@@ -12,6 +12,7 @@ import {
   CadPart,
   EdgeThickness,
   PartShape,
+  JoineryType,
   createAssemblyFromTemplate,
   regenerateAssemblyParts,
   splitCompartmentNode,
@@ -26,6 +27,7 @@ import {
   createKitchenLayoutAssemblies,
   buildAssemblyThreeGroup,
   detectAssemblyCollisions,
+  detectPanelJoints,
   PlacedAssemblyUnit
 } from '../utils/furnitureCadEngine';
 
@@ -66,7 +68,8 @@ const SHAPE_OPTIONS: Array<{ id: PartShape; label: string }> = [
   { id: 'l_cut', label: 'Decupaj L' },
   { id: 'chamfer', label: 'Teșitură' },
   { id: 'rounded', label: 'Colț Rotund' },
-  { id: 'mansard_slope', label: 'Pantă Mansardă' }
+  { id: 'mansard_slope', label: 'Pantă Mansardă' },
+  { id: 'curved_arc', label: 'Panou Curbat (Rază)' }
 ];
 
 const FILL_OPTIONS: Array<{ id: CompartmentFill; label: string }> = [
@@ -174,6 +177,11 @@ export default function FurnitureCadStudioSection({
 
   const collisions = useMemo(
     () => (activeAssembly ? detectAssemblyCollisions(activeAssembly) : []),
+    [activeAssembly]
+  );
+
+  const jointsCount = useMemo(
+    () => (activeAssembly ? detectPanelJoints(activeAssembly).length : 0),
     [activeAssembly]
   );
 
@@ -736,6 +744,46 @@ export default function FurnitureCadStudioSection({
                 </div>
               )}
 
+              {/* Joinery & Hardware Scheme */}
+              <div className={cardCls}>
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="font-bold uppercase tracking-wider text-[#8B949E]">
+                    {isRo ? 'Sistem Îmbinare (Feronerie)' : 'Joinery / Fasteners Scheme'}
+                  </span>
+                  <span className="font-mono text-[10px] text-sky-300">
+                    {jointsCount} {isRo ? 'îmbinări' : 'joints'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {(
+                    [
+                      { id: 'minifix_dowel', label: 'Minifix Ø15 + Diblu' },
+                      { id: 'confirmat', label: 'Confirmate 5×50' },
+                      { id: 'dowel_only', label: 'Dibluri Lemn Ø8' },
+                      { id: 'rafix', label: 'Rafix Ø20 mm' }
+                    ] as Array<{ id: JoineryType; label: string }>
+                  ).map((jt) => {
+                    const active = (activeAssembly.joineryType || 'minifix_dowel') === jt.id;
+                    return (
+                      <button
+                        key={jt.id}
+                        type="button"
+                        onClick={() =>
+                          commitAssembly({ ...activeAssembly, joineryType: jt.id })
+                        }
+                        className={`rounded-md border px-2 py-1 text-[10.5px] font-medium cursor-pointer transition ${
+                          active
+                            ? 'border-[#17789E] bg-[#0F5773] text-[#F5F7FA]'
+                            : 'border-[#262B34] bg-[#090A0C] text-[#C9D1D9] hover:border-white/25'
+                        }`}
+                      >
+                        {jt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
               {/* Recursive Compartment Splitter */}
               {activeAssembly.templateId !== 'blank' && (
                 <div className={cardCls}>
@@ -813,6 +861,78 @@ export default function FurnitureCadStudioSection({
                               {fo.label}
                             </button>
                           ))}
+                        </div>
+
+                        {/* Elasticity lock + Frame / Sliding Leaf Options */}
+                        <div className="grid grid-cols-2 gap-1.5 text-[10.5px] text-[#C9D1D9] pt-1 border-t border-white/[0.06]">
+                          <div className="flex items-center justify-between gap-1">
+                            <span title="0 = zonă elastică">Fix (mm):</span>
+                            <input
+                              type="number"
+                              min={0}
+                              max={2400}
+                              step={10}
+                              placeholder="Elastic"
+                              value={node.lockedSpanMm || 0}
+                              onChange={(e) =>
+                                commitAssembly(
+                                  {
+                                    ...activeAssembly,
+                                    rootNode: updateCompartmentNode(activeAssembly.rootNode, node.id, {
+                                      lockedSpanMm: Math.max(0, Number(e.target.value) || 0) || undefined
+                                    })
+                                  },
+                                  true
+                                )
+                              }
+                              className="w-16 rounded border border-[#262B34] bg-[#090A0C] px-1.5 py-0.5 text-[10.5px] font-mono text-[#F5F7FA]"
+                            />
+                          </div>
+                          {node.fill === 'door_sliding' ? (
+                            <div className="flex items-center justify-between gap-1">
+                              <span>Foi culisante:</span>
+                              <select
+                                value={node.slidingDoorsCount || 2}
+                                onChange={(e) =>
+                                  commitAssembly(
+                                    {
+                                      ...activeAssembly,
+                                      rootNode: updateCompartmentNode(activeAssembly.rootNode, node.id, {
+                                        slidingDoorsCount: Number(e.target.value) || 2
+                                      })
+                                    },
+                                    true
+                                  )
+                                }
+                                className="rounded border border-[#262B34] bg-[#090A0C] px-1 py-0.5 text-[10.5px] text-[#F5F7FA]"
+                              >
+                                <option value={2}>2 Foi</option>
+                                <option value={3}>3 Foi</option>
+                              </select>
+                            </div>
+                          ) : (
+                            <div className="flex items-center justify-between gap-1">
+                              <span>Front:</span>
+                              <select
+                                value={node.frontStyle || 'slab'}
+                                onChange={(e) =>
+                                  commitAssembly(
+                                    {
+                                      ...activeAssembly,
+                                      rootNode: updateCompartmentNode(activeAssembly.rootNode, node.id, {
+                                        frontStyle: e.target.value as 'slab' | 'frame'
+                                      })
+                                    },
+                                    true
+                                  )
+                                }
+                                className="rounded border border-[#262B34] bg-[#090A0C] px-1 py-0.5 text-[10.5px] text-[#F5F7FA]"
+                              >
+                                <option value="slab">Plin</option>
+                                <option value="frame">Ramă 45°</option>
+                              </select>
+                            </div>
+                          )}
                         </div>
 
                         <div className="flex items-center justify-between gap-2 text-[11px] text-[#C9D1D9]">
@@ -1460,7 +1580,7 @@ export default function FurnitureCadStudioSection({
                     </label>
                   </div>
 
-                  {/* Shape & Grain */}
+                  {/* Shape & Grain + Pre-milling & Grain Angle */}
                   <div className="grid grid-cols-2 gap-2">
                     <div>
                       <label className={labelCls}>Formă Piesă</label>
@@ -1501,6 +1621,92 @@ export default function FurnitureCadStudioSection({
                       </select>
                     </div>
                   </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className={labelCls}>Pre-frezare Cant (mm)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={3}
+                        step={0.5}
+                        value={activePart.preMillMm ?? 0}
+                        onChange={(e) =>
+                          commitAssembly(
+                            updateCadPart(activeAssembly, activePart.id, {
+                              preMillMm: Math.max(0, Number(e.target.value) || 0)
+                            })
+                          )
+                        }
+                        className={inputCls}
+                      />
+                    </div>
+                    <div>
+                      <label className={labelCls}>Unghi Fibră (°)</label>
+                      <input
+                        type="number"
+                        min={-90}
+                        max={90}
+                        step={15}
+                        value={activePart.grainAngleDeg ?? 0}
+                        onChange={(e) =>
+                          commitAssembly(
+                            updateCadPart(activeAssembly, activePart.id, {
+                              grainAngleDeg: Number(e.target.value) || 0
+                            })
+                          )
+                        }
+                        className={inputCls}
+                      />
+                    </div>
+                  </div>
+
+                  {activePart.shape === 'curved_arc' && (
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className={labelCls}>Rază Curbură (mm)</label>
+                        <input
+                          type="number"
+                          min={100}
+                          max={2000}
+                          step={25}
+                          value={activePart.shapeParams?.radiusMm ?? 350}
+                          onChange={(e) =>
+                            commitAssembly(
+                              updateCadPart(activeAssembly, activePart.id, {
+                                shapeParams: {
+                                  ...activePart.shapeParams,
+                                  radiusMm: Math.max(100, Number(e.target.value) || 350)
+                                }
+                              })
+                            )
+                          }
+                          className={inputCls}
+                        />
+                      </div>
+                      <div>
+                        <label className={labelCls}>Unghi Arc (°)</label>
+                        <input
+                          type="number"
+                          min={15}
+                          max={180}
+                          step={5}
+                          value={activePart.shapeParams?.arcAngleDeg ?? 90}
+                          onChange={(e) =>
+                            commitAssembly(
+                              updateCadPart(activeAssembly, activePart.id, {
+                                shapeParams: {
+                                  ...activePart.shapeParams,
+                                  arcAngleDeg: Math.min(180, Math.max(15, Number(e.target.value) || 90))
+                                }
+                              })
+                            )
+                          }
+                          className={inputCls}
+                        />
+                      </div>
+                    </div>
+                  )}
 
                   {/* Conditional Shape Params */}
                   {activePart.shape === 'l_cut' && (

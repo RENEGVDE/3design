@@ -277,10 +277,10 @@ export function optimizeSheetNesting(panels: any[], sheet = DEFAULT_SHEET) {
         name: p.partName || p.name || `Panel ${idx + 1}`,
         partName: p.partName || p.name || `Panel ${idx + 1}`,
         cabinet: p.cabinet || 'Mobilier',
-        length: Math.max(p.length || p.lengthMm || 100, p.width || p.widthMm || 100),
-        width: Math.min(p.length || p.lengthMm || 100, p.width || p.widthMm || 100),
-        origLength: p.length || p.lengthMm || 100,
-        origWidth: p.width || p.widthMm || 100,
+        length: Math.max(p.rawLengthMm || p.length || p.lengthMm || 100, p.rawWidthMm || p.width || p.widthMm || 100),
+        width: Math.min(p.rawLengthMm || p.length || p.lengthMm || 100, p.rawWidthMm || p.width || p.widthMm || 100),
+        origLength: p.rawLengthMm || p.length || p.lengthMm || 100,
+        origWidth: p.rawWidthMm || p.width || p.widthMm || 100,
         thickness: p.thickness || p.thicknessMm || 18,
         material: p.material || 'PAL Melaminat',
         grain: p.grain || 'Vertical',
@@ -355,12 +355,17 @@ export function optimizeSheetNesting(panels: any[], sheet = DEFAULT_SHEET) {
     s.placedPanels.forEach((p: any) => {
       sheetUsed += p.w * p.h;
     });
+    s.offcuts = (s.freeRectangles || [])
+      .filter((r: any) => Math.max(r.w, r.h) >= 300 && Math.min(r.w, r.h) >= 200)
+      .map((r: any) => ({ w: Math.round(r.w), h: Math.round(r.h) }));
     s.usedAreaMm2 = sheetUsed;
     s.efficiencyPct = Math.min(100, (sheetUsed / sheetAreaMm2) * 100);
     s.efficiencyPercent = Number(s.efficiencyPct.toFixed(1));
     s.wastePct = 100 - s.efficiencyPct;
     totalUsedAreaMm2 += sheetUsed;
   });
+
+  const totalOffcutsCount = sheets.reduce((acc, s) => acc + (s.offcuts?.length || 0), 0);
 
   const totalSheets = sheets.length;
   const totalSheetAreaMm2 = totalSheets * sheetAreaMm2;
@@ -381,7 +386,8 @@ export function optimizeSheetNesting(panels: any[], sheet = DEFAULT_SHEET) {
     scrapAreaSqM: wasteAreaM2,
     totalUsedArea,
     totalCutMeters,
-    totalPlacedParts: expandedItems.length
+    totalPlacedParts: expandedItems.length,
+    totalOffcutsCount
   };
 }
 
@@ -828,8 +834,12 @@ export function drawAssemblyOrthogonalView(
   const originY = (height - drawH) / 2 + drawH; // floor Y=0 at bottom
 
   const parts = Array.isArray(assembly.parts) ? assembly.parts : [];
+  let partNum = 0;
+  const shelfYLevelsMm: number[] = [];
+
   for (const p of parts) {
     if (p.role === 'hardware') continue;
+    partNum += 1;
     const L = p.dimensionsMm?.length || 100;
     const W = p.dimensionsMm?.width || 100;
     const T = p.dimensionsMm?.thickness || 18;
@@ -856,6 +866,9 @@ export function drawAssemblyOrthogonalView(
     const spanX = view === 'front' ? sx : sz;
     const centerX = view === 'front' ? p.localPosMm?.x || 0 : p.localPosMm?.z || 0;
     const centerY = p.localPosMm?.y || 0;
+    if (p.role === 'shelf' || (p.role === 'carcass' && sy <= 30)) {
+      shelfYLevelsMm.push(Math.round(centerY));
+    }
 
     const px = originX + (totalW / 2 + centerX - spanX / 2) * scale;
     const py = originY - (centerY + sy / 2) * scale;
@@ -872,6 +885,57 @@ export function drawAssemblyOrthogonalView(
     ctx.lineWidth = p.role === 'front' ? 1.5 : 1;
     ctx.fillRect(px, py, pw, ph);
     ctx.strokeRect(px, py, pw, ph);
+
+    // Draw part callout bubble (#P1, P2...) when panel footprint is readable
+    if (pw >= 18 && ph >= 14 && partNum <= 24) {
+      const bx = px + pw / 2;
+      const by = py + ph / 2;
+      ctx.save();
+      ctx.fillStyle = '#0f172a';
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.arc(bx, by, 8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#f8fafc';
+      ctx.font = 'bold 9px monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(`${partNum}`, bx, by);
+      ctx.restore();
+    }
+  }
+
+  // Interior vertical compartment clearances chain on the right side
+  const uniqueLevels = Array.from(new Set([0, ...shelfYLevelsMm, Math.round(totalH)])).sort(
+    (a, b) => a - b
+  );
+  if (uniqueLevels.length > 2) {
+    const rightDimX = originX + drawW + 22;
+    ctx.save();
+    ctx.strokeStyle = '#10b981';
+    ctx.fillStyle = '#6ee7b7';
+    ctx.font = '10px monospace';
+    ctx.lineWidth = 1;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    for (let i = 0; i < uniqueLevels.length - 1; i++) {
+      const hMm = uniqueLevels[i + 1] - uniqueLevels[i];
+      if (hMm < 25) continue;
+      const y1 = originY - uniqueLevels[i] * scale;
+      const y2 = originY - uniqueLevels[i + 1] * scale;
+      ctx.beginPath();
+      ctx.moveTo(rightDimX, y1);
+      ctx.lineTo(rightDimX, y2);
+      ctx.moveTo(rightDimX - 4, y1);
+      ctx.lineTo(rightDimX + 4, y1);
+      ctx.moveTo(rightDimX - 4, y2);
+      ctx.lineTo(rightDimX + 4, y2);
+      ctx.stroke();
+      ctx.fillText(`${hMm}`, rightDimX + 7, (y1 + y2) / 2);
+    }
+    ctx.restore();
   }
 
   // Overall Horizontal & Vertical Dimensions

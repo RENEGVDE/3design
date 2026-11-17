@@ -7,7 +7,14 @@ import {
   drawAssemblyOrthogonalView,
   generateCncDrillingCsv
 } from '../utils/furnitureEngineering';
-import { generateAssemblyCncHoles, generatePanelDxf } from '../utils/furnitureCadEngine';
+import {
+  generateAssemblyCncHoles,
+  generatePanelDxf,
+  generatePanelGCode,
+  generatePanelBiesseCix,
+  generatePanelHomagMpr,
+  packPanelsIntoBoxes
+} from '../utils/furnitureCadEngine';
 import {
   Dialog,
   DialogContent,
@@ -43,7 +50,7 @@ export default function TechnicalReportModal({
 
   // 2D Blueprint & Orthogonal CAD state
   const [selectedBlueprintPartId, setSelectedBlueprintPartId] = useState(null);
-  const [blueprintMode, setBlueprintMode] = useState<'panel' | 'ortho_front' | 'ortho_side' | 'labels'>('panel');
+  const [blueprintMode, setBlueprintMode] = useState<'panel' | 'ortho_front' | 'ortho_side' | 'labels' | 'packing'>('panel');
   const blueprintCanvasRef = useRef(null);
   const nestingCanvasRef = useRef(null);
 
@@ -499,7 +506,9 @@ export default function TechnicalReportModal({
       drawPanelBlueprint(canvas, selectedPart, holes);
     }, [activeTab, selectedBlueprintPartId, aggregatedParts, blueprintMode, importedModels, cadCncRows]);
 
-    const handleDownloadPanelDxf = () => {
+    const packedBoxes = useMemo(() => packPanelsIntoBoxes(aggregatedParts, 25), [aggregatedParts]);
+
+    const downloadCamFile = (ext: 'dxf' | 'nc' | 'cix' | 'mpr') => {
       const selectedPart = aggregatedParts.find((p) => p.id === selectedBlueprintPartId) || aggregatedParts[0];
       if (!selectedPart) return;
       const cadModel = importedModels.find((m) => m.id === selectedPart.modelId && m.isCadAssembly && m.cadAssembly);
@@ -523,15 +532,25 @@ export default function TechnicalReportModal({
         cutouts: selectedPart.cutouts,
         groove: selectedPart.groove
       };
-      const dxfContent = generatePanelDxf(partObj as any, cadCncRows);
-      const blob = new Blob([dxfContent], { type: 'application/dxf;charset=utf-8;' });
+      const content =
+        ext === 'dxf'
+          ? generatePanelDxf(partObj as any, cadCncRows)
+          : ext === 'nc'
+            ? generatePanelGCode(partObj as any, cadCncRows)
+            : ext === 'cix'
+              ? generatePanelBiesseCix(partObj as any, cadCncRows)
+              : generatePanelHomagMpr(partObj as any, cadCncRows);
+      const blob = new Blob([content], { type: 'text/plain;charset=utf-8;' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `${selectedPart.partName.replace(/\s+/g, '_')}_${selectedPart.lengthMm}x${selectedPart.widthMm}.dxf`;
+      a.download = `${selectedPart.partName.replace(/\s+/g, '_')}_${selectedPart.lengthMm}x${selectedPart.widthMm}.${ext}`;
       a.click();
       URL.revokeObjectURL(url);
     };
+
+    const handleDownloadPanelDxf = () => downloadCamFile('dxf');
+    const handleDownloadPanelGCode = () => downloadCamFile('nc');
 
     // Handlers for CSV, WhatsApp & Print
     const handleDownloadCsv = () => {
@@ -1012,7 +1031,22 @@ export default function TechnicalReportModal({
                                             />
                                           </div>
 
-                                          {/* Visual Workshop Legend */}
+                                          {/* Visual Workshop Legend & Usable Offcuts */}
+                                          {nestingResult.totalOffcutsCount > 0 && (
+                                            <div className="rounded-lg border border-[#355E43]/70 bg-[#1F3627]/40 px-3.5 py-2 text-xs text-emerald-200 flex flex-wrap items-center justify-between gap-2">
+                                              <span>
+                                                ♻️ <strong>Resturi Refolosibile (≥ 300×200 mm):</strong>{' '}
+                                                {(nestingResult.sheets[activeSheetIndex]?.offcuts || [])
+                                                  .slice(0, 6)
+                                                  .map((o: any) => `${o.w}×${o.h} mm`)
+                                                  .join(' • ') || `${nestingResult.totalOffcutsCount} buc. total pe proiect`}
+                                              </span>
+                                              <span className="font-mono text-[11px] text-[#8B949E]">
+                                                Debitare calculată pe dimensiuni brute (minus cant ABS)
+                                              </span>
+                                            </div>
+                                          )}
+
                                           <div className="flex flex-wrap gap-x-[18px] gap-y-3 items-center justify-center px-3.5 py-2.5 bg-[#14171C] rounded-lg border border-white/[0.08] text-[0.74rem] text-[#C9D1D9] print:bg-slate-50 print:text-slate-800 print:border-slate-300">
                                             <div className="flex items-center gap-1.5">
                                               <span className="w-3.5 h-3.5 bg-amber-600/70 border-2 border-amber-500 rounded-[3px]" />
@@ -1070,7 +1104,8 @@ export default function TechnicalReportModal({
                                                       { id: 'panel', label: isRo ? 'Schiță Panou' : 'Panel 2D' },
                                                       { id: 'ortho_front', label: isRo ? 'Vedere Față' : 'Front View' },
                                                       { id: 'ortho_side', label: isRo ? 'Vedere Laterală' : 'Side View' },
-                                                      { id: 'labels', label: isRo ? 'Etichete Atelier' : 'Shop Labels' }
+                                                      { id: 'labels', label: isRo ? 'Etichete Atelier' : 'Shop Labels' },
+                                                      { id: 'packing', label: isRo ? 'Ambalare Colete' : 'Packing Boxes' }
                                                     ] as const
                                                   ).map((m) => (
                                                     <button
@@ -1092,12 +1127,63 @@ export default function TechnicalReportModal({
                                                     className="inline-flex items-center gap-1 rounded-lg border border-[#355E43] bg-[#1F3627] px-2.5 py-1.5 text-xs font-bold text-[#F5F7FA] hover:bg-[#2A4935] cursor-pointer transition"
                                                   >
                                                     <span>📐</span>
-                                                    <span>{isRo ? 'Export DXF' : 'Export DXF'}</span>
+                                                    <span>DXF</span>
+                                                  </button>
+                                                  <button
+                                                    type="button"
+                                                    onClick={handleDownloadPanelGCode}
+                                                    className="inline-flex items-center gap-1 rounded-lg border border-[#17789E] bg-[#0F5773] px-2.5 py-1.5 text-xs font-bold text-[#F5F7FA] hover:bg-[#146E91] cursor-pointer transition"
+                                                  >
+                                                    <span>⚙️</span>
+                                                    <span>G-Code (.nc)</span>
+                                                  </button>
+                                                  <button
+                                                    type="button"
+                                                    onClick={() => downloadCamFile('cix')}
+                                                    className="inline-flex items-center gap-1 rounded-lg border border-[#262B34] bg-[#14171C] px-2 py-1.5 text-xs font-semibold text-[#C9D1D9] hover:border-white/25 cursor-pointer transition"
+                                                  >
+                                                    <span>Biesse (.cix)</span>
+                                                  </button>
+                                                  <button
+                                                    type="button"
+                                                    onClick={() => downloadCamFile('mpr')}
+                                                    className="inline-flex items-center gap-1 rounded-lg border border-[#262B34] bg-[#14171C] px-2 py-1.5 text-xs font-semibold text-[#C9D1D9] hover:border-white/25 cursor-pointer transition"
+                                                  >
+                                                    <span>Homag (.mpr)</span>
                                                   </button>
                                                 </div>
                                               </div>
 
-                                              {blueprintMode === 'labels' ? (
+                                              {blueprintMode === 'packing' ? (
+                                                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                                                  {packedBoxes.map((box) => (
+                                                    <div
+                                                      key={box.boxIndex}
+                                                      className="rounded-xl border border-white/15 bg-[#090A0C] p-3.5 text-xs space-y-2 print:border-slate-400 print:bg-white print:text-slate-900"
+                                                    >
+                                                      <div className="flex items-center justify-between border-b border-white/10 pb-1.5">
+                                                        <span className="font-bold text-sm text-[#F5F7FA] print:text-slate-900">
+                                                          📦 Colet #{box.boxIndex} ({box.items.length} piese)
+                                                        </span>
+                                                        <span className="font-mono font-bold text-emerald-300 print:text-slate-900">
+                                                          {box.weightKg} kg
+                                                        </span>
+                                                      </div>
+                                                      <div className="font-mono text-[11px] text-sky-300 print:text-slate-700">
+                                                        Cutie carton: {box.maxDimsMm.length} × {box.maxDimsMm.width} × {box.maxDimsMm.height} mm
+                                                      </div>
+                                                      <ul className="space-y-1 text-[11px] text-[#C9D1D9] print:text-slate-800 max-h-36 overflow-y-auto">
+                                                        {box.items.map((it, i) => (
+                                                          <li key={i} className="flex justify-between gap-2">
+                                                            <span className="truncate">{it.cabinet} — {it.partName}</span>
+                                                            <span className="font-mono shrink-0">{it.lengthMm}×{it.widthMm} ({it.weightKg}kg)</span>
+                                                          </li>
+                                                        ))}
+                                                      </ul>
+                                                    </div>
+                                                  ))}
+                                                </div>
+                                              ) : blueprintMode === 'labels' ? (
                                                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
                                                   {aggregatedParts.map((p, idx) => (
                                                     <div
@@ -1135,6 +1221,27 @@ export default function TechnicalReportModal({
                                                       <div className="text-[10px] font-mono text-emerald-300 print:text-slate-700">
                                                         Cant: {p.edgeBanding}
                                                       </div>
+                                                      {/* Deterministic Workshop Barcode Strip */}
+                                                      <svg
+                                                        viewBox="0 0 120 18"
+                                                        className="w-full h-4 bg-white rounded px-1 py-0.5 mt-1"
+                                                        aria-label={`Barcode ${p.id}`}
+                                                      >
+                                                        {Array.from({ length: 30 }).map((_, bIdx) => {
+                                                          const ch = p.id.charCodeAt(bIdx % p.id.length) || 65;
+                                                          const bw = (ch + bIdx * 3) % 3 === 0 ? 2.5 : 1.2;
+                                                          return (
+                                                            <rect
+                                                              key={bIdx}
+                                                              x={2 + bIdx * 3.9}
+                                                              y={1}
+                                                              width={bw}
+                                                              height={16}
+                                                              fill="#090a0c"
+                                                            />
+                                                          );
+                                                        })}
+                                                      </svg>
                                                     </div>
                                                   ))}
                                                 </div>
@@ -1196,7 +1303,12 @@ export default function TechnicalReportModal({
                                                               <td className={`${tdClass} font-mono text-right`}>{r.depthMm} mm</td>
                                                               <td className={`${tdClass} font-mono text-right`}>{r.xMm} mm</td>
                                                               <td className={`${tdClass} font-mono text-right`}>{r.yMm} mm</td>
-                                                              <td className={tdClass}>{r.face}</td>
+                                                              <td className={tdClass}>
+                                                                <span className={`inline-block rounded px-1.5 py-0.5 text-[10px] font-semibold mr-1.5 ${r.plane === 'edge' ? 'bg-amber-500/20 text-amber-300' : 'bg-sky-500/20 text-sky-300'}`}>
+                                                                  {r.plane === 'edge' ? 'CANT' : 'FAȚĂ'}
+                                                                </span>
+                                                                {r.face}
+                                                              </td>
                                                             </tr>
                                                           ))
                                                         : aggregatedParts.slice(0, 20).map((p, idx) => (

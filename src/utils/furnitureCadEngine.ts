@@ -14,7 +14,9 @@ export type PartShape =
   | 'l_cut'
   | 'chamfer'
   | 'rounded'
-  | 'mansard_slope';
+  | 'mansard_slope'
+  | 'curved_arc'
+  | 'custom_poly';
 export type PartMotionType =
   | 'none'
   | 'hinge_l'
@@ -53,6 +55,8 @@ export interface ShapeParams {
   chamferMm?: number;
   radiusMm?: number;
   slopeDropMm?: number;
+  arcAngleDeg?: number;
+  contourPoints?: Array<{ xMm: number; yMm: number }>;
 }
 
 export interface PanelCutout {
@@ -111,6 +115,8 @@ export interface CadPart {
   sourceNodeId?: string;
   cutouts?: PanelCutout[];
   groove?: PanelGroove;
+  preMillMm?: number;
+  grainAngleDeg?: number;
 }
 
 export interface CompartmentNode {
@@ -119,11 +125,16 @@ export interface CompartmentNode {
   splitAxis?: 'vertical' | 'horizontal' | null;
   children?: CompartmentNode[];
   ratios?: number[];
+  lockedSpanMm?: number;
   fill?: CompartmentFill;
+  frontStyle?: 'slab' | 'frame';
+  slidingDoorsCount?: number;
   shelvesCount?: number;
   drawersCount?: number;
   hasRail?: boolean;
 }
+
+export type JoineryType = 'minifix_dowel' | 'confirmat' | 'dowel_only' | 'rafix';
 
 export interface FurnitureAssembly {
   id: string;
@@ -140,6 +151,7 @@ export interface FurnitureAssembly {
   hasBackPanel: boolean;
   hasCountertop: boolean;
   handleType: 'none' | 'bar' | 'knob' | 'gola';
+  joineryType?: JoineryType;
   rootNode: CompartmentNode;
   parts: CadPart[];
 }
@@ -727,11 +739,32 @@ export function regenerateAssemblyParts(
       const sumR = rawRatios.reduce((a, b) => a + b, 0) || 1;
       const normRatios = rawRatios.map((r) => r / sumR);
 
+      const allocateSpans = (totalUsable: number): number[] => {
+        const lockedSum = node.children!.reduce(
+          (acc, c) => acc + (c.lockedSpanMm && c.lockedSpanMm > 40 ? c.lockedSpanMm : 0),
+          0
+        );
+        const elasticIdx = node.children!
+          .map((c, i) => (c.lockedSpanMm && c.lockedSpanMm > 40 ? -1 : i))
+          .filter((i) => i >= 0);
+        if (elasticIdx.length === 0 || lockedSum >= totalUsable - 40 * elasticIdx.length) {
+          return normRatios.map((r) => totalUsable * r);
+        }
+        const rem = totalUsable - lockedSum;
+        const elasticRSum = elasticIdx.reduce((acc, i) => acc + normRatios[i], 0) || 1;
+        return node.children!.map((c, i) =>
+          c.lockedSpanMm && c.lockedSpanMm > 40
+            ? c.lockedSpanMm
+            : rem * (normRatios[i] / elasticRSum)
+        );
+      };
+
       if (node.splitAxis === 'vertical') {
         const usableW = spanW - T * (count - 1);
+        const childWidths = allocateSpans(usableW);
         let cursorX = minX;
         node.children.forEach((child, idx) => {
-          const childW = usableW * normRatios[idx];
+          const childW = childWidths[idx];
           solveNode(child, cursorX, cursorX + childW, minY, maxY);
           cursorX += childW;
           if (idx < count - 1) {
@@ -757,9 +790,10 @@ export function regenerateAssemblyParts(
         });
       } else {
         const usableH = spanH - T * (count - 1);
+        const childHeights = allocateSpans(usableH);
         let cursorY = minY;
         node.children.forEach((child, idx) => {
-          const childH = usableH * normRatios[idx];
+          const childH = childHeights[idx];
           solveNode(child, minX, maxX, cursorY, cursorY + childH);
           cursorY += childH;
           if (idx < count - 1) {
@@ -836,11 +870,19 @@ export function regenerateAssemblyParts(
       const dCount = Math.max(1, node.drawersCount || 3);
       const gap = 3;
       const dHeight = (spanH - gap * (dCount - 1)) / dCount;
+      const slideClear = 13;
+      const boxOuterW = spanW - slideClear * 2;
+      const boxInnerW = boxOuterW - T * 2;
+      const boxH = Math.max(60, Math.min(180, dHeight - 42));
+      const boxD = Math.min(500, Math.max(150, innerDepth - 36));
+      const boxCenterZ = D / 2 - boxD / 2 - 12;
+
       for (let d = 0; d < dCount; d++) {
         const dy = minY + d * (dHeight + gap) + dHeight / 2;
+        const dNum = d + 1;
         generated.push({
-          id: `${node.id}_drawer_${d + 1}`,
-          name: `Front Sertar ${d + 1}`,
+          id: `${node.id}_drawer_${dNum}`,
+          name: `Front Sertar ${dNum}`,
           role: 'front',
           shape: 'rect',
           dimensionsMm: { length: spanW + T - 4, width: dHeight, thickness: T },
@@ -851,6 +893,85 @@ export function regenerateAssemblyParts(
           motion: { type: 'drawer', openAmount: 0 },
           sourceNodeId: node.id
         });
+
+        // Full 5-part drawer box when compartment fits standard slides
+        if (boxInnerW >= 80 && boxD >= 150) {
+          generated.push(
+            {
+              id: `${node.id}_drawer_${dNum}_box_l`,
+              name: `Lat. Stânga Sertar ${dNum}`,
+              role: 'carcass',
+              shape: 'rect',
+              dimensionsMm: { length: boxH, width: boxD, thickness: T },
+              localPosMm: { x: cx - boxOuterW / 2 + T / 2, y: dy, z: boxCenterZ },
+              localRotDeg: { x: 0, y: 0, z: 90 },
+              grain: 'length',
+              edges: DEFAULT_EDGES('1mm', 'none'),
+              motion: { type: 'none' },
+              sourceNodeId: node.id
+            },
+            {
+              id: `${node.id}_drawer_${dNum}_box_r`,
+              name: `Lat. Dreapta Sertar ${dNum}`,
+              role: 'carcass',
+              shape: 'rect',
+              dimensionsMm: { length: boxH, width: boxD, thickness: T },
+              localPosMm: { x: cx + boxOuterW / 2 - T / 2, y: dy, z: boxCenterZ },
+              localRotDeg: { x: 0, y: 0, z: 90 },
+              grain: 'length',
+              edges: DEFAULT_EDGES('1mm', 'none'),
+              motion: { type: 'none' },
+              sourceNodeId: node.id
+            },
+            {
+              id: `${node.id}_drawer_${dNum}_box_back`,
+              name: `Spate Sertar ${dNum}`,
+              role: 'carcass',
+              shape: 'rect',
+              dimensionsMm: { length: boxInnerW, width: boxH, thickness: T },
+              localPosMm: { x: cx, y: dy, z: boxCenterZ - boxD / 2 + T / 2 },
+              localRotDeg: { x: 90, y: 0, z: 0 },
+              grain: 'length',
+              edges: DEFAULT_EDGES('0.4mm', 'none'),
+              motion: { type: 'none' },
+              sourceNodeId: node.id
+            },
+            {
+              id: `${node.id}_drawer_${dNum}_box_subfront`,
+              name: `Contrafront Sertar ${dNum}`,
+              role: 'carcass',
+              shape: 'rect',
+              dimensionsMm: { length: boxInnerW, width: boxH, thickness: T },
+              localPosMm: { x: cx, y: dy, z: boxCenterZ + boxD / 2 - T / 2 },
+              localRotDeg: { x: 90, y: 0, z: 0 },
+              grain: 'length',
+              edges: DEFAULT_EDGES('0.4mm', 'none'),
+              motion: { type: 'none' },
+              sourceNodeId: node.id
+            },
+            {
+              id: `${node.id}_drawer_${dNum}_box_btm`,
+              name: `Fund HDF Sertar ${dNum}`,
+              role: 'back',
+              shape: 'rect',
+              dimensionsMm: {
+                length: boxOuterW - 4,
+                width: boxD - 4,
+                thickness: Math.max(3, assembly.backThicknessMm || 4)
+              },
+              localPosMm: {
+                x: cx,
+                y: dy - boxH / 2 + Math.max(3, assembly.backThicknessMm || 4) / 2 + 2,
+                z: boxCenterZ
+              },
+              localRotDeg: { x: 0, y: 0, z: 0 },
+              grain: 'none',
+              edges: { top: 'none', bottom: 'none', left: 'none', right: 'none' },
+              motion: { type: 'none' },
+              sourceNodeId: node.id
+            }
+          );
+        }
       }
     } else if (fill === 'door_double') {
       const leafW = (spanW + T - 6) / 2;
@@ -880,27 +1001,78 @@ export function regenerateAssemblyParts(
         motion: { type: 'hinge_r', openAmount: 0 },
         sourceNodeId: node.id
       });
+    } else if (fill === 'door_sliding') {
+      const doorsCount = Math.max(2, Math.min(4, node.slidingDoorsCount || (spanW > 1700 ? 3 : 2)));
+      const overlap = 26;
+      const trackDeduct = 40;
+      const leafW = Math.round((spanW + (doorsCount - 1) * overlap) / doorsCount);
+      const leafH = Math.max(120, Math.round(spanH - trackDeduct));
+
+      // Top & Bottom aluminum sliding tracks
+      generated.push(
+        {
+          id: `${node.id}_track_top`,
+          name: 'Șină Superioară Aluminiu',
+          role: 'hardware',
+          shape: 'rect',
+          dimensionsMm: { length: spanW, width: 65, thickness: 20 },
+          localPosMm: { x: cx, y: maxY - 10, z: D / 2 - 42 },
+          localRotDeg: { x: 0, y: 0, z: 0 },
+          grain: 'none',
+          edges: { top: 'none', bottom: 'none', left: 'none', right: 'none' },
+          motion: { type: 'none' },
+          sourceNodeId: node.id
+        },
+        {
+          id: `${node.id}_track_btm`,
+          name: 'Șină Inferioară Aluminiu',
+          role: 'hardware',
+          shape: 'rect',
+          dimensionsMm: { length: spanW, width: 65, thickness: 12 },
+          localPosMm: { x: cx, y: minY + 6, z: D / 2 - 42 },
+          localRotDeg: { x: 0, y: 0, z: 0 },
+          grain: 'none',
+          edges: { top: 'none', bottom: 'none', left: 'none', right: 'none' },
+          motion: { type: 'none' },
+          sourceNodeId: node.id
+        }
+      );
+
+      for (let i = 0; i < doorsCount; i++) {
+        const lx = minX + leafW / 2 + i * (leafW - overlap);
+        const lz = D / 2 - 22 - (i % 2) * 26;
+        generated.push({
+          id: `${node.id}_slide_${i + 1}`,
+          name: `Foaie Culisantă ${i + 1}`,
+          role: 'front',
+          shape: 'rect',
+          dimensionsMm: { length: leafW, width: leafH, thickness: T },
+          localPosMm: { x: lx, y: cy, z: lz },
+          localRotDeg: { x: 90, y: 0, z: 0 },
+          grain: 'width',
+          edges: { top: '2mm', bottom: '2mm', left: '2mm', right: '2mm' },
+          motion: { type: 'sliding', openAmount: 0 },
+          sourceNodeId: node.id
+        });
+      }
     } else if (
       fill === 'door_left' ||
       fill === 'door_right' ||
-      fill === 'door_lift' ||
-      fill === 'door_sliding'
+      fill === 'door_lift'
     ) {
       const motionType: PartMotionType =
         fill === 'door_left'
           ? 'hinge_l'
           : fill === 'door_right'
             ? 'hinge_r'
-            : fill === 'door_lift'
-              ? 'lift'
-              : 'sliding';
+            : 'lift';
       generated.push({
         id: `${node.id}_door`,
         name:
-          fill === 'door_sliding'
-            ? 'Ușă Culisantă'
-            : fill === 'door_lift'
-              ? 'Ușă Rabatabilă'
+          fill === 'door_lift'
+            ? 'Ușă Rabatabilă'
+            : node.frontStyle === 'frame'
+              ? 'Ușă Ramă 45°'
               : 'Ușă',
         role: 'front',
         shape: 'rect',
@@ -1097,11 +1269,15 @@ export function removeCadPart(
   };
 }
 
-function applyPlanarBoxUVs(geo: THREE.BufferGeometry, uvScale = 2.0) {
+function applyPlanarBoxUVs(geo: THREE.BufferGeometry, uvScale = 2.0, angleDeg = 0) {
   const pos = geo.attributes.position;
   const norm = geo.attributes.normal;
   if (!pos || !norm) return;
   const uvs = new Float32Array(pos.count * 2);
+  const rad = THREE.MathUtils.degToRad(angleDeg);
+  const cosA = Math.cos(rad);
+  const sinA = Math.sin(rad);
+
   for (let i = 0; i < pos.count; i++) {
     const px = pos.getX(i) * uvScale;
     const py = pos.getY(i) * uvScale;
@@ -1109,16 +1285,17 @@ function applyPlanarBoxUVs(geo: THREE.BufferGeometry, uvScale = 2.0) {
     const nx = Math.abs(norm.getX(i));
     const ny = Math.abs(norm.getY(i));
     const nz = Math.abs(norm.getZ(i));
+    let u = px;
+    let v = py;
     if (ny >= nx && ny >= nz) {
-      uvs[i * 2] = px;
-      uvs[i * 2 + 1] = pz;
+      u = px;
+      v = pz;
     } else if (nx >= nz) {
-      uvs[i * 2] = pz;
-      uvs[i * 2 + 1] = py;
-    } else {
-      uvs[i * 2] = px;
-      uvs[i * 2 + 1] = py;
+      u = pz;
+      v = py;
     }
+    uvs[i * 2] = angleDeg ? u * cosA - v * sinA : u;
+    uvs[i * 2 + 1] = angleDeg ? u * sinA + v * cosA : v;
   }
   geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
 }
@@ -1127,11 +1304,12 @@ export function createShapeGeometryMm(part: CadPart): THREE.BufferGeometry {
   const L = Math.max(10, part.dimensionsMm.length) * 0.001;
   const W = Math.max(10, part.dimensionsMm.width) * 0.001;
   const T = Math.max(2, part.dimensionsMm.thickness) * 0.001;
+  const angleDeg = part.grainAngleDeg || 0;
   const hasCutouts = Boolean(part.cutouts && part.cutouts.length > 0);
 
   if (part.shape === 'rect' && !hasCutouts) {
     const geo = new THREE.BoxGeometry(L, T, W);
-    applyPlanarBoxUVs(geo);
+    applyPlanarBoxUVs(geo, 2.0, angleDeg);
     geo.computeBoundingBox();
     return geo;
   }
@@ -1175,6 +1353,29 @@ export function createShapeGeometryMm(part: CadPart): THREE.BufferGeometry {
     shape.quadraticCurveTo(-hw, hd, -hw, hd - r);
     shape.lineTo(-hw, -hd + r);
     shape.quadraticCurveTo(-hw, -hd, -hw + r, -hd);
+  } else if (part.shape === 'curved_arc') {
+    const outerR = Math.max(T * 2, (part.shapeParams?.radiusMm || 350) * 0.001);
+    const innerR = Math.max(T, outerR - T);
+    const sweepRad = THREE.MathUtils.degToRad(
+      Math.min(180, Math.max(15, part.shapeParams?.arcAngleDeg || 90))
+    );
+    const aStart = -sweepRad / 2;
+    const aEnd = sweepRad / 2;
+    shape.absarc(0, -outerR + hd, outerR, Math.PI / 2 + aStart, Math.PI / 2 + aEnd, false);
+    shape.absarc(0, -outerR + hd, innerR, Math.PI / 2 + aEnd, Math.PI / 2 + aStart, true);
+    shape.closePath();
+  } else if (
+    part.shape === 'custom_poly' &&
+    Array.isArray(part.shapeParams?.contourPoints) &&
+    part.shapeParams.contourPoints.length >= 3
+  ) {
+    part.shapeParams.contourPoints.forEach((pt, idx) => {
+      const px = pt.xMm * 0.001;
+      const py = pt.yMm * 0.001;
+      if (idx === 0) shape.moveTo(px, py);
+      else shape.lineTo(px, py);
+    });
+    shape.closePath();
   } else {
     // mansard_slope
     const drop = Math.min(W * 0.8, Math.max(0.05, (part.shapeParams?.slopeDropMm || 450) * 0.001));
@@ -1343,6 +1544,37 @@ export function buildAssemblyThreeGroup(
       y: Math.round(posShiftY * 1000 * 10) / 10
     };
     attachHandleToFrontMesh(mesh, part, assembly.handleType, pivotOffsetX, pivotOffsetZ);
+
+    // Render 3D metallic hinge cup discs on inner side of hinged doors
+    if (
+      part.role === 'front' &&
+      (part.motion.type === 'hinge_l' || part.motion.type === 'hinge_r')
+    ) {
+      const W_m = Math.max(10, part.dimensionsMm.width) * 0.001;
+      const T_m = Math.max(2, part.dimensionsMm.thickness) * 0.001;
+      const cupCount = part.dimensionsMm.width > 1400 ? 4 : part.dimensionsMm.width > 900 ? 3 : 2;
+      const cupMat = new THREE.MeshStandardMaterial({
+        color: '#9ca3af',
+        roughness: 0.25,
+        metalness: 0.9
+      });
+      const cupX =
+        part.motion.type === 'hinge_l'
+          ? 0.0225
+          : -0.0225;
+      for (let i = 0; i < cupCount; i++) {
+        const zOff =
+          cupCount === 2
+            ? i === 0
+              ? -W_m / 2 + 0.1
+              : W_m / 2 - 0.1
+            : -W_m / 2 + 0.1 + ((W_m - 0.2) * i) / (cupCount - 1);
+        const cup = new THREE.Mesh(new THREE.CylinderGeometry(0.0175, 0.0175, 0.005, 16), cupMat);
+        cup.position.set(cupX, T_m / 2 + 0.002, zOff);
+        mesh.add(cup);
+      }
+    }
+
     root.add(mesh);
   }
 
@@ -1427,10 +1659,27 @@ export function assemblyToPanelCuttingList(assembly: FurnitureAssembly) {
         p.edges.right !== 'none' ? `Dr:${p.edges.right}` : ''
       ].filter(Boolean);
 
-      const lengthMm = Math.round(p.dimensionsMm.length);
+      const arcDevelopedLength =
+        p.shape === 'curved_arc'
+          ? Math.round(
+              Math.max(100, (p.shapeParams?.radiusMm || 350) - p.dimensionsMm.thickness / 2) *
+                THREE.MathUtils.degToRad(Math.min(180, Math.max(15, p.shapeParams?.arcAngleDeg || 90)))
+            )
+          : Math.round(p.dimensionsMm.length);
+
+      const lengthMm = arcDevelopedLength;
       const widthMm = Math.round(p.dimensionsMm.width);
-      const deductL = edgeThicknessMm(p.edges.left) + edgeThicknessMm(p.edges.right);
-      const deductW = edgeThicknessMm(p.edges.top) + edgeThicknessMm(p.edges.bottom);
+      const pm = Math.max(0, p.preMillMm || 0);
+      const deductL =
+        edgeThicknessMm(p.edges.left) +
+        edgeThicknessMm(p.edges.right) -
+        (p.edges.left !== 'none' ? pm : 0) -
+        (p.edges.right !== 'none' ? pm : 0);
+      const deductW =
+        edgeThicknessMm(p.edges.top) +
+        edgeThicknessMm(p.edges.bottom) -
+        (p.edges.top !== 'none' ? pm : 0) -
+        (p.edges.bottom !== 'none' ? pm : 0);
       const rawLengthMm = Math.max(10, Math.round((lengthMm - deductL) * 10) / 10);
       const rawWidthMm = Math.max(10, Math.round((widthMm - deductW) * 10) / 10);
 
@@ -1604,10 +1853,78 @@ export interface CadCncDrillRow {
   xMm: number;
   yMm: number;
   face: string;
+  plane?: 'face' | 'edge';
+}
+
+export interface DetectedPanelJoint {
+  partA: CadPart;
+  partB: CadPart;
+  spanMm: number;
+  positionsMm: number[];
+}
+
+export function detectPanelJoints(assembly: FurnitureAssembly): DetectedPanelJoint[] {
+  const parts = assembly.parts.filter(
+    (p) => p.role !== 'hardware' && p.role !== 'back' && p.role !== 'front'
+  );
+  const joints: DetectedPanelJoint[] = [];
+  const gapTol = 3;
+
+  for (let i = 0; i < parts.length; i++) {
+    const a = parts[i];
+    const ba = getPartWorldBoundsMm(a);
+    const sxA = ba.maxX - ba.minX;
+    const syA = ba.maxY - ba.minY;
+    const szA = ba.maxZ - ba.minZ;
+
+    for (let j = i + 1; j < parts.length; j++) {
+      const b = parts[j];
+      const bb = getPartWorldBoundsMm(b);
+      const sxB = bb.maxX - bb.minX;
+      const syB = bb.maxY - bb.minY;
+      const szB = bb.maxZ - bb.minZ;
+
+      const ox = Math.min(ba.maxX, bb.maxX) - Math.max(ba.minX, bb.minX);
+      const oy = Math.min(ba.maxY, bb.maxY) - Math.max(ba.minY, bb.minY);
+      const oz = Math.min(ba.maxZ, bb.maxZ) - Math.max(ba.minZ, bb.minZ);
+
+      const gx = Math.max(ba.minX - bb.maxX, bb.minX - ba.maxX);
+      const gy = Math.max(ba.minY - bb.maxY, bb.minY - ba.maxY);
+      const gz = Math.max(ba.minZ - bb.maxZ, bb.minZ - ba.maxZ);
+
+      let span = 0;
+      if (Math.abs(gx) <= gapTol && oy >= 10 && oz >= 45 && syA !== syB) {
+        span = Math.max(oy, oz);
+      } else if (Math.abs(gy) <= gapTol && ox >= 10 && oz >= 45 && sxA !== sxB) {
+        span = Math.max(ox, oz);
+      } else if (Math.abs(gz) <= gapTol && ox >= 10 && oy >= 45 && szA !== szB) {
+        span = Math.max(ox, oy);
+      }
+
+      if (span >= 45) {
+        const edgeOff = Math.min(50, Math.round(span * 0.2));
+        const usable = Math.max(20, span - edgeOff * 2);
+        const count = Math.max(2, Math.floor(usable / 280) + 1);
+        const positionsMm: number[] = [];
+        for (let k = 0; k < count; k++) {
+          positionsMm.push(
+            count === 1
+              ? Math.round(span / 2)
+              : Math.round(edgeOff + (usable * k) / (count - 1))
+          );
+        }
+        joints.push({ partA: a, partB: b, spanMm: Math.round(span), positionsMm });
+      }
+    }
+  }
+  return joints;
 }
 
 export function generateAssemblyCncHoles(assembly: FurnitureAssembly): CadCncDrillRow[] {
   const rows: CadCncDrillRow[] = [];
+  const joinery: JoineryType = assembly.joineryType || 'minifix_dowel';
+
+  // 1. Hinge cup holes & System 32 shelf pin lines
   for (const part of assembly.parts) {
     if (part.role === 'hardware' || part.role === 'back') continue;
     const L = Math.round(part.dimensionsMm.length);
@@ -1634,7 +1951,8 @@ export function generateAssemblyCncHoles(assembly: FurnitureAssembly): CadCncDri
           depthMm: 12.5,
           xMm: xEdge,
           yMm: yPos,
-          face: 'Față Interioară'
+          face: 'Față Interioară',
+          plane: 'face'
         });
       }
     } else if (part.role === 'shelf') {
@@ -1642,49 +1960,153 @@ export function generateAssemblyCncHoles(assembly: FurnitureAssembly): CadCncDri
         {
           cabinet: assembly.name,
           partName: part.name,
-          operation: 'Suport Poliță / Minifix Ø15',
-          diameterMm: 15,
-          depthMm: 13.5,
-          xMm: 34,
-          yMm: 37,
-          face: 'Față Inferioară'
-        },
-        {
-          cabinet: assembly.name,
-          partName: part.name,
-          operation: 'Suport Poliță / Minifix Ø15',
-          diameterMm: 15,
-          depthMm: 13.5,
-          xMm: Math.max(40, L - 34),
-          yMm: Math.max(40, W - 37),
-          face: 'Față Inferioară'
-        }
-      );
-    } else if (part.role === 'carcass') {
-      rows.push(
-        {
-          cabinet: assembly.name,
-          partName: part.name,
-          operation: 'Confirmat Ø7 mm (Trecere)',
-          diameterMm: 7,
-          depthMm: part.dimensionsMm.thickness,
-          xMm: 50,
-          yMm: 9,
-          face: 'Față Exterioară'
-        },
-        {
-          cabinet: assembly.name,
-          partName: part.name,
-          operation: 'System 32 (Ø5 mm Polițe)',
+          operation: 'Suport Poliță System 32 (Ø5)',
           diameterMm: 5,
           depthMm: 10,
-          xMm: Math.round(L / 2),
+          xMm: 37,
           yMm: 37,
-          face: 'Față Interioară'
+          face: 'Față Inferioară',
+          plane: 'face'
+        },
+        {
+          cabinet: assembly.name,
+          partName: part.name,
+          operation: 'Suport Poliță System 32 (Ø5)',
+          diameterMm: 5,
+          depthMm: 10,
+          xMm: Math.max(40, L - 37),
+          yMm: Math.max(40, W - 37),
+          face: 'Față Inferioară',
+          plane: 'face'
         }
       );
     }
   }
+
+  // 2. Contact-detected structural joints (dual face + edge CNC holes)
+  const joints = detectPanelJoints(assembly);
+  for (const joint of joints) {
+    const { partA, partB, positionsMm } = joint;
+    const tA = Math.round(partA.dimensionsMm.thickness / 2);
+    const tB = Math.round(partB.dimensionsMm.thickness / 2);
+
+    for (const pos of positionsMm) {
+      if (joinery === 'minifix_dowel') {
+        rows.push(
+          {
+            cabinet: assembly.name,
+            partName: partA.name,
+            operation: 'Excentric Minifix Ø15 mm',
+            diameterMm: 15,
+            depthMm: 13.5,
+            xMm: 34,
+            yMm: pos,
+            face: 'Față Interioară',
+            plane: 'face'
+          },
+          {
+            cabinet: assembly.name,
+            partName: partA.name,
+            operation: 'Diblu Lemn Ø8 mm (Cant)',
+            diameterMm: 8,
+            depthMm: 28,
+            xMm: tA,
+            yMm: Math.min(Math.round(partA.dimensionsMm.width) - 18, pos + 32),
+            face: 'Cant Lateral',
+            plane: 'edge'
+          },
+          {
+            cabinet: assembly.name,
+            partName: partB.name,
+            operation: 'Tijă Minifix Ø5 mm',
+            diameterMm: 5,
+            depthMm: 12,
+            xMm: pos,
+            yMm: tB,
+            face: 'Față Interioară',
+            plane: 'face'
+          }
+        );
+      } else if (joinery === 'confirmat') {
+        rows.push(
+          {
+            cabinet: assembly.name,
+            partName: partA.name,
+            operation: 'Confirmat Ø7 mm (Trecere)',
+            diameterMm: 7,
+            depthMm: partA.dimensionsMm.thickness,
+            xMm: pos,
+            yMm: tA,
+            face: 'Față Exterioară',
+            plane: 'face'
+          },
+          {
+            cabinet: assembly.name,
+            partName: partB.name,
+            operation: 'Pilot Confirmat Ø5 mm (Cant)',
+            diameterMm: 5,
+            depthMm: 35,
+            xMm: tB,
+            yMm: pos,
+            face: 'Cant Lateral',
+            plane: 'edge'
+          }
+        );
+      } else if (joinery === 'dowel_only') {
+        rows.push(
+          {
+            cabinet: assembly.name,
+            partName: partA.name,
+            operation: 'Diblu Ø8 mm (Cant)',
+            diameterMm: 8,
+            depthMm: 24,
+            xMm: tA,
+            yMm: pos,
+            face: 'Cant Lateral',
+            plane: 'edge'
+          },
+          {
+            cabinet: assembly.name,
+            partName: partB.name,
+            operation: 'Diblu Ø8 mm (Față)',
+            diameterMm: 8,
+            depthMm: 14,
+            xMm: pos,
+            yMm: tB,
+            face: 'Față Interioară',
+            plane: 'face'
+          }
+        );
+      } else {
+        // rafix
+        rows.push(
+          {
+            cabinet: assembly.name,
+            partName: partA.name,
+            operation: 'Rafix Ø20 mm',
+            diameterMm: 20,
+            depthMm: 14.2,
+            xMm: 9.5,
+            yMm: pos,
+            face: 'Față Interioară',
+            plane: 'face'
+          },
+          {
+            cabinet: assembly.name,
+            partName: partB.name,
+            operation: 'Bolt Rafix Ø5 mm',
+            diameterMm: 5,
+            depthMm: 12,
+            xMm: pos,
+            yMm: tB,
+            face: 'Față Interioară',
+            plane: 'face'
+          }
+        );
+      }
+    }
+  }
+
   return rows;
 }
 
@@ -1836,13 +2258,175 @@ export function generatePanelDxf(part: CadPart, cncHoles: CadCncDrillRow[] = [])
     addPolyline([[0, off], [L, off], [L, off + gw], [0, off + gw]], 'CANAL_HDF');
   }
 
-  // CNC holes matching this part
+  // CNC holes matching this part (separated by Face vs Edge plane)
   for (const h of cncHoles) {
     if (h.partName === part.name) {
-      addCircle(h.xMm, h.yMm, h.diameterMm / 2, 'GAURI_FATA');
+      addCircle(
+        h.xMm,
+        h.yMm,
+        h.diameterMm / 2,
+        h.plane === 'edge' ? 'GAURI_CANT' : 'GAURI_FATA'
+      );
     }
   }
 
   lines.push('0', 'ENDSEC', '0', 'EOF');
   return lines.join('\n');
+}
+
+export function generatePanelGCode(part: CadPart, cncHoles: CadCncDrillRow[] = []): string {
+  const L = Math.max(10, Math.round(part.dimensionsMm.length));
+  const W = Math.max(10, Math.round(part.dimensionsMm.width));
+  const T = Math.max(2, Math.round(part.dimensionsMm.thickness));
+  const partHoles = cncHoles.filter((h) => h.partName === part.name && h.plane !== 'edge');
+
+  const nc: string[] = [
+    `(PANOU: ${part.name} - ${L}x${W}x${T} mm)`,
+    'G90 G21 G17',
+    'G54',
+    'S18000 M03'
+  ];
+
+  // Tool 1: Drills grouped by diameter
+  const diameters = Array.from(new Set(partHoles.map((h) => h.diameterMm))).sort((a, b) => a - b);
+  diameters.forEach((dia, idx) => {
+    nc.push(`(--- SCULA D${dia}mm ---)`);
+    nc.push(`T${idx + 1} M06`);
+    nc.push('G00 Z15.0');
+    for (const h of partHoles.filter((r) => r.diameterMm === dia)) {
+      const zDepth = -Math.min(T, Math.max(2, h.depthMm)).toFixed(2);
+      nc.push(`G81 X${h.xMm.toFixed(2)} Y${h.yMm.toFixed(2)} Z${zDepth} R3.0 F1200`);
+    }
+    nc.push('G80');
+  });
+
+  // Outer contour pass with endmill T10
+  nc.push('(--- FREZARE CONTUR ---)');
+  nc.push('T10 M06');
+  nc.push('G00 Z15.0');
+  nc.push('G00 X0.00 Y0.00');
+  nc.push(`G01 Z-${(T + 0.5).toFixed(2)} F1800`);
+  nc.push(`G01 X${L.toFixed(2)} Y0.00 F4500`);
+  nc.push(`G01 X${L.toFixed(2)} Y${W.toFixed(2)}`);
+  nc.push(`G01 X0.00 Y${W.toFixed(2)}`);
+  nc.push('G01 X0.00 Y0.00');
+  nc.push('G00 Z25.0');
+  nc.push('M05');
+  nc.push('M30');
+  return nc.join('\n');
+}
+
+export function generatePanelBiesseCix(part: CadPart, cncHoles: CadCncDrillRow[] = []): string {
+  const L = Math.max(10, Math.round(part.dimensionsMm.length));
+  const W = Math.max(10, Math.round(part.dimensionsMm.width));
+  const T = Math.max(2, Math.round(part.dimensionsMm.thickness));
+  const lines: string[] = [
+    'BEGIN ID CID3',
+    '\tREL= 5.0',
+    'END ID',
+    '',
+    'BEGIN MAINDATA',
+    `\tLPX=${L.toFixed(2)}`,
+    `\tLPY=${W.toFixed(2)}`,
+    `\tLPZ=${T.toFixed(2)}`,
+    `\tNAME="${part.name}"`,
+    'END MAINDATA',
+    ''
+  ];
+
+  const holes = cncHoles.filter((h) => h.partName === part.name);
+  holes.forEach((h, idx) => {
+    lines.push('BEGIN MACRO');
+    lines.push('\tNAME=BG');
+    lines.push(`\tPARAM,NAME=ID,VALUE="B${idx + 1}"`);
+    lines.push(`\tPARAM,NAME=SIDE,VALUE=${h.plane === 'edge' ? 1 : 0}`);
+    lines.push(`\tPARAM,NAME=X,VALUE=${h.xMm.toFixed(2)}`);
+    lines.push(`\tPARAM,NAME=Y,VALUE=${h.yMm.toFixed(2)}`);
+    lines.push(`\tPARAM,NAME=DP,VALUE=${Math.min(T, h.depthMm).toFixed(2)}`);
+    lines.push(`\tPARAM,NAME=DIA,VALUE=${h.diameterMm.toFixed(1)}`);
+    lines.push('END MACRO');
+    lines.push('');
+  });
+
+  return lines.join('\n');
+}
+
+export function generatePanelHomagMpr(part: CadPart, cncHoles: CadCncDrillRow[] = []): string {
+  const L = Math.max(10, Math.round(part.dimensionsMm.length));
+  const W = Math.max(10, Math.round(part.dimensionsMm.width));
+  const T = Math.max(2, Math.round(part.dimensionsMm.thickness));
+  const lines: string[] = [
+    '[H',
+    'VERSION="4.0 Alpha"',
+    'OP="0"',
+    '[001',
+    `LA="${L}"`,
+    `BR="${W}"`,
+    `DI="${T}"`,
+    '<100 \\WerkStck\\',
+    'LA="LA"',
+    'BR="BR"',
+    'DI="DI"',
+    ''
+  ];
+
+  const holes = cncHoles.filter((h) => h.partName === part.name);
+  holes.forEach((h) => {
+    lines.push(h.plane === 'edge' ? '<103 \\BohrHoriz\\' : '<102 \\BohrVert\\');
+    lines.push(`XA="${h.xMm.toFixed(2)}"`);
+    lines.push(`YA="${h.yMm.toFixed(2)}"`);
+    lines.push(`BM="${h.plane === 'edge' ? 'XP' : 'LS'}"`);
+    lines.push(`TI="${Math.min(T, h.depthMm).toFixed(2)}"`);
+    lines.push(`DU="${h.diameterMm.toFixed(1)}"`);
+    lines.push('');
+  });
+
+  lines.push('!');
+  return lines.join('\n');
+}
+
+export interface PackedBoxSummary {
+  boxIndex: number;
+  weightKg: number;
+  maxDimsMm: { length: number; width: number; height: number };
+  items: Array<{ cabinet: string; partName: string; lengthMm: number; widthMm: number; weightKg: number }>;
+}
+
+export function packPanelsIntoBoxes(
+  parts: Array<{ cabinet: string; partName: string; lengthMm: number; widthMm: number; thicknessMm: number; material?: string }>,
+  maxWeightKg = 25
+): PackedBoxSummary[] {
+  const sorted = [...parts].sort((a, b) => b.lengthMm * b.widthMm - a.lengthMm * a.widthMm);
+  const boxes: PackedBoxSummary[] = [];
+
+  for (const p of sorted) {
+    const densityKgPerM3 = (p.material || '').includes('MDF') ? 750 : (p.material || '').includes('HDF') ? 850 : 680;
+    const volM3 = (p.lengthMm * p.widthMm * (p.thicknessMm || 18)) / 1_000_000_000;
+    const wKg = Math.max(0.15, Math.round(volM3 * densityKgPerM3 * 100) / 100);
+
+    let target = boxes.find((b) => b.weightKg + wKg <= maxWeightKg && b.items.length < 14);
+    if (!target) {
+      target = {
+        boxIndex: boxes.length + 1,
+        weightKg: 0,
+        maxDimsMm: { length: 0, width: 0, height: 0 },
+        items: []
+      };
+      boxes.push(target);
+    }
+
+    target.items.push({
+      cabinet: p.cabinet,
+      partName: p.partName,
+      lengthMm: p.lengthMm,
+      widthMm: p.widthMm,
+      weightKg: wKg
+    });
+    target.weightKg = Math.round((target.weightKg + wKg) * 100) / 100;
+    target.maxDimsMm.length = Math.max(target.maxDimsMm.length, p.lengthMm + 20);
+    target.maxDimsMm.width = Math.max(target.maxDimsMm.width, p.widthMm + 20);
+    target.maxDimsMm.height += p.thicknessMm || 18;
+  }
+
+  return boxes;
 }

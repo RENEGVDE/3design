@@ -16,7 +16,12 @@ import {
   buildAssemblyThreeGroup,
   assemblyToPanelCuttingList,
   detectAssemblyCollisions,
-  generatePanelDxf
+  detectPanelJoints,
+  generatePanelDxf,
+  generatePanelGCode,
+  generatePanelBiesseCix,
+  generatePanelHomagMpr,
+  packPanelsIntoBoxes
 } from '../furnitureCadEngine';
 
 describe('furnitureCadEngine', () => {
@@ -170,6 +175,77 @@ describe('furnitureCadEngine', () => {
     const dup = duplicateCadPart(asm, editedPart.id);
     const collisions = detectAssemblyCollisions(dup.assembly);
     expect(collisions.length).toBeGreaterThan(0);
+  });
+
+  it('generates 5-part drawer boxes, contact-detected dual face/edge joinery holes, and ISO G-Code', () => {
+    const chest = createAssemblyFromTemplate('chest_drawers');
+    expect(chest.parts.some((p) => p.name.startsWith('Lat. Stânga Sertar'))).toBe(true);
+    expect(chest.parts.some((p) => p.name.startsWith('Spate Sertar'))).toBe(true);
+    expect(chest.parts.some((p) => p.name.startsWith('Fund HDF Sertar'))).toBe(true);
+    expect(detectAssemblyCollisions(chest)).toHaveLength(0);
+
+    const joints = detectPanelJoints(chest);
+    expect(joints.length).toBeGreaterThan(0);
+
+    const minifixHoles = generateAssemblyCncHoles({ ...chest, joineryType: 'minifix_dowel' });
+    expect(minifixHoles.some((h) => h.plane === 'edge' && h.diameterMm === 8)).toBe(true);
+    expect(minifixHoles.some((h) => h.plane === 'face' && h.diameterMm === 15)).toBe(true);
+
+    const confirmatHoles = generateAssemblyCncHoles({ ...chest, joineryType: 'confirmat' });
+    expect(confirmatHoles.some((h) => h.plane === 'face' && h.diameterMm === 7)).toBe(true);
+    expect(confirmatHoles.some((h) => h.plane === 'edge' && h.diameterMm === 5)).toBe(true);
+
+    const leftSide = chest.parts.find((p) => p.name === 'Laterală Stânga')!;
+    const gcode = generatePanelGCode(leftSide, minifixHoles);
+    expect(gcode).toContain('G90 G21');
+    expect(gcode).toContain('G81');
+    expect(gcode).toContain('M30');
+  });
+
+  it('supports lockedSpanMm elasticity, overlapping sliding doors, curved panels, CIX/MPR CAM & flat-pack boxing', () => {
+    let ward = createAssemblyFromTemplate('wardrobe_hinged');
+    const children = [...ward.rootNode.children!];
+    children[0] = { ...children[0], lockedSpanMm: 300, fill: 'door_left' };
+    ward = regenerateAssemblyParts({
+      ...ward,
+      widthMm: 1400,
+      rootNode: { ...ward.rootNode, children }
+    });
+    const leftDoor = ward.parts.find((p) => p.id.startsWith(children[0].id) && p.role === 'front');
+    // Left door fits 300mm locked compartment regardless of overall width expansion
+    expect(Math.round(leftDoor!.dimensionsMm.length)).toBeLessThan(340);
+
+    // Overlapping sliding wardrobe
+    const slideWard = createAssemblyFromTemplate('wardrobe_sliding');
+    const slidingLeaves = slideWard.parts.filter((p) => p.motion.type === 'sliding');
+    expect(slidingLeaves.length).toBeGreaterThanOrEqual(2);
+    expect(slideWard.parts.some((p) => p.name.includes('Șină Superioară'))).toBe(true);
+
+    // Curved panel geometry + pre-milling allowance
+    const curvedAdded = addManualPart(ward, 'front');
+    const curvedAsm = updateCadPart(curvedAdded.assembly, curvedAdded.part.id, {
+      shape: 'curved_arc',
+      shapeParams: { radiusMm: 350, arcAngleDeg: 90 },
+      preMillMm: 0.5
+    });
+    const curvedPart = curvedAsm.parts.find((p) => p.id === curvedAdded.part.id)!;
+    const curvedGeo = createShapeGeometryMm(curvedPart);
+    expect(curvedGeo.attributes.position.count).toBeGreaterThan(24);
+
+    // Biesse CIX & Homag MPR post-processors
+    const holes = generateAssemblyCncHoles(ward);
+    const leftSide = ward.parts.find((p) => p.name === 'Laterală Stânga')!;
+    expect(generatePanelBiesseCix(leftSide, holes)).toContain('BEGIN MAINDATA');
+    expect(generatePanelHomagMpr(leftSide, holes)).toContain('<100 \\WerkStck\\');
+
+    // Flat-pack box packing under 25 kg limit
+    const cutList = assemblyToPanelCuttingList(ward).map((c) => ({
+      cabinet: ward.name,
+      ...c
+    }));
+    const boxes = packPanelsIntoBoxes(cutList, 25);
+    expect(boxes.length).toBeGreaterThanOrEqual(1);
+    expect(boxes.every((b) => b.weightKg <= 25 || b.items.length === 1)).toBe(true);
   });
 });
 
