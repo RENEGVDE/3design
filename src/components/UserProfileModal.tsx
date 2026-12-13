@@ -37,6 +37,7 @@ import {
   DialogTitle,
 } from './ui/dialog';
 import { Tabs, TabsList, TabsTrigger } from './ui/tabs';
+import { Switch } from './ui/switch';
 import { cn } from '../utils/cn';
 
 export interface UserProfileModalProps {
@@ -45,6 +46,11 @@ export interface UserProfileModalProps {
   lang: string;
   currentUser: CloudUserProfile | null;
   activeCloudProject: { id: string; name: string } | null;
+  hasUnsavedCloudChanges?: boolean;
+  cloudAutosaveEnabled?: boolean;
+  lastCloudSavedAt?: number | null;
+  onToggleCloudAutosave?: (enabled: boolean) => void;
+  onCloudProjectSaved?: (project: { id: string; name: string }) => void;
   onGetWorkspacePayload: () => any;
   onCaptureThumbnailDataUrl?: () => string | null;
   onApplyCloudProject: (payload: any, summary: CloudProjectSummary) => Promise<void> | void;
@@ -57,6 +63,11 @@ export default function UserProfileModal({
   lang,
   currentUser,
   activeCloudProject,
+  hasUnsavedCloudChanges = false,
+  cloudAutosaveEnabled = false,
+  lastCloudSavedAt = null,
+  onToggleCloudAutosave,
+  onCloudProjectSaved,
   onGetWorkspacePayload,
   onCaptureThumbnailDataUrl,
   onApplyCloudProject,
@@ -207,6 +218,7 @@ export default function UserProfileModal({
         onProgress: (percent, label) => setSyncProgress({ percent, label }),
       });
 
+      onCloudProjectSaved?.({ id: savedSummary.id, name: savedSummary.name });
       await fetchProjects(currentUser.uid);
       const msg = isRo
         ? `Proiectul „${savedSummary.name}” a fost salvat în Cloud!`
@@ -577,8 +589,32 @@ export default function UserProfileModal({
 
               {/* Save Current Scene to Cloud */}
               <div className="rounded-2xl border border-[#17789E]/50 bg-[#0F5773]/15 p-3.5 space-y-2.5">
-                <div className="text-xs font-bold text-[#F5F7FA]">
-                  ☁️ {isRo ? 'Salvează Scena 3D Curentă în Cloud' : 'Save Current 3D Scene to Cloud'}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-bold text-[#F5F7FA]">
+                    <span>
+                      ☁️ {isRo ? 'Salvează Scena 3D Curentă în Cloud' : 'Save Current 3D Scene to Cloud'}
+                    </span>
+                    {activeCloudProject && hasUnsavedCloudChanges && (
+                      <span className="rounded-md border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
+                        {isRo ? 'Modificări nesalvate' : isRu ? 'Есть изменения' : 'Unsaved changes'}
+                      </span>
+                    )}
+                    {activeCloudProject && !hasUnsavedCloudChanges && lastCloudSavedAt && (
+                      <span className="rounded-md border border-emerald-500/35 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-200">
+                        {isRo ? 'Sincronizat' : isRu ? 'Синхронизировано' : 'Synced'}
+                      </span>
+                    )}
+                  </div>
+
+                  {onToggleCloudAutosave && (
+                    <label className="flex cursor-pointer items-center gap-2 text-[11px] font-medium text-[#C9D1D9]">
+                      <span>{isRo ? 'Autosave Cloud' : isRu ? 'Автосохранение' : 'Cloud Autosave'}</span>
+                      <Switch
+                        checked={cloudAutosaveEnabled}
+                        onCheckedChange={onToggleCloudAutosave}
+                      />
+                    </label>
+                  )}
                 </div>
                 <div className="flex flex-wrap gap-2">
                   <input

@@ -3,12 +3,19 @@ import {
   getAuth,
   GoogleAuthProvider,
   signInWithPopup,
+  createUserWithEmailAndPassword,
+  signInWithEmailAndPassword,
   signOut as firebaseSignOut,
   onAuthStateChanged,
   updateProfile,
   type Auth,
   type User as FirebaseUser
 } from 'firebase/auth';
+import {
+  offloadWorkspaceAssetsToStorage,
+  hydrateWorkspaceAssetsFromStorage,
+  deleteProjectStorageAssets
+} from './firebaseStorageAssets';
 import {
   getFirestore,
   doc,
@@ -39,7 +46,7 @@ function getFirebaseAuth(): Auth {
   return cachedAuth;
 }
 
-function sanitizePhotoUrl(url?: string | null): string | null {
+export function sanitizePhotoUrl(url?: string | null): string | null {
   if (!url || typeof url !== 'string') return null;
   try {
     const parsed = new URL(url);
@@ -49,13 +56,14 @@ function sanitizePhotoUrl(url?: string | null): string | null {
   }
 }
 
-async function buildUnifiedGoogleProfile(
+async function buildUnifiedAuthProfile(
   fbUser: FirebaseUser,
   fallbackCreatedAt?: number
 ): Promise<CloudUserProfile> {
   const email = normalizeEmail(fbUser.email || '');
   const unifiedUid = await getDeterministicUidForEmail(email);
   const displayName = (fbUser.displayName || email.split('@')[0] || 'User').trim();
+  const isGoogle = fbUser.providerData?.some((p) => p.providerId === 'google.com') ?? false;
   const createdMs = fbUser.metadata?.creationTime
     ? Date.parse(fbUser.metadata.creationTime) || fallbackCreatedAt || Date.now()
     : fallbackCreatedAt || Date.now();
@@ -65,7 +73,7 @@ async function buildUnifiedGoogleProfile(
     email,
     displayName,
     photoURL: sanitizePhotoUrl(fbUser.photoURL),
-    provider: 'google',
+    provider: isGoogle ? 'google' : 'email',
     createdAt: createdMs
   };
 }
@@ -83,6 +91,7 @@ export interface CloudUserProfile {
 export interface CloudProjectSummary {
   id: string;
   uid: string;
+  ownerAuthUid?: string | null;
   name: string;
   createdAt: number;
   updatedAt: number;
@@ -90,6 +99,8 @@ export interface CloudProjectSummary {
   appliancesCount: number;
   roomSummary: string;
   thumbnailDataUrl: string | null;
+  thumbnailStorageUrl?: string | null;
+  storageAssetPaths?: string[];
   chunkCount: number;
   totalBytes: number;
 }
@@ -102,7 +113,7 @@ const IDB_PROJECTS_STORE = 'cloud_projects_cache';
 const IDB_ACCOUNTS_STORE = 'local_accounts_fallback';
 
 // Helper: deterministic email key & SHA-256 hash
-function normalizeEmail(email: string): string {
+export function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
 }
 
@@ -121,7 +132,7 @@ async function sha256Hex(input: string): Promise<string> {
   return 'fnv_' + (h >>> 0).toString(16);
 }
 
-async function getDeterministicUidForEmail(email: string): Promise<string> {
+export async function getDeterministicUidForEmail(email: string): Promise<string> {
   const clean = normalizeEmail(email);
   const hash = await sha256Hex('3design_uid_v1:' + clean);
   return 'usr_' + hash.slice(0, 24);
@@ -385,7 +396,7 @@ function ensureFirebaseAuthObserver() {
     onAuthStateChanged(auth, async (fbUser) => {
       if (fbUser && fbUser.email) {
         const persisted = getPersistedCloudUser();
-        const baseProfile = await buildUnifiedGoogleProfile(fbUser, persisted?.createdAt);
+        const baseProfile = await buildUnifiedAuthProfile(fbUser, persisted?.createdAt);
 
         await migrateFirebaseUidProjectsToUnified(fbUser.uid, baseProfile.uid);
 
@@ -410,7 +421,7 @@ function ensureFirebaseAuthObserver() {
           notifyAuthListeners(baseProfile);
         }
       } else {
-        // Only clear persisted session if it was a Firebase Google Auth session
+        // Only clear persisted session if it was a Firebase Auth session
         const persisted = getPersistedCloudUser();
         if (persisted && persisted.firebaseAuthUid) {
           notifyAuthListeners(null);
@@ -434,7 +445,8 @@ export function subscribeToAuthChanges(cb: AuthListener): () => void {
 }
 
 /**
- * Register a new user with Email + Password in Cloud Firestore.
+ * Register a new user with Email + Password using native Firebase Authentication,
+ * with fallback to legacy Firestore accounts if Email/Password provider is not yet enabled.
  */
 export async function registerWithEmail(
   email: string,
@@ -450,70 +462,117 @@ export async function registerWithEmail(
   }
   const cleanName = (displayName || cleanEmail.split('@')[0]).trim();
   const uid = await getDeterministicUidForEmail(cleanEmail);
-  const passwordHash = await hashPassword(cleanEmail, password);
 
+  // 1. Prefer native Firebase Authentication Email/Password
   try {
-    const accountRef = doc(db, 'cloud_accounts', uid);
-    const existingSnap = await getDoc(accountRef);
-    if (existingSnap.exists()) {
-      const data = existingSnap.data();
-      if (data && data.passwordHash) {
-        // If the user entered the exact same password, sign them right in!
-        if (data.passwordHash === passwordHash) {
-          const existingProfile: CloudUserProfile = {
-            uid,
-            email: cleanEmail,
-            displayName: data.displayName || cleanName,
-            photoURL: sanitizePhotoUrl(data.photoURL),
-            provider: data.provider || 'email',
-            createdAt: data.createdAt || Date.now()
-          };
-          notifyAuthListeners(existingProfile);
-          return existingProfile;
-        }
-        throw new Error('Există deja un cont cu acest email. Folosește opțiunea de Autentificare (Login).');
-      }
-      if (data && (data.googleLinked || data.firebaseAuthUid)) {
-        throw new Error(
-          'Există deja un cont Google asociat cu acest email. Folosește butonul „Continuă cu Google / Gmail”.'
-        );
-      }
+    const auth = getFirebaseAuth();
+    const cred = await createUserWithEmailAndPassword(auth, cleanEmail, password);
+    const fbUser = cred.user;
+    if (cleanName) {
+      await updateProfile(fbUser, { displayName: cleanName }).catch(() => {});
     }
 
+    const now = Date.now();
     const profile: CloudUserProfile = {
       uid,
+      firebaseAuthUid: fbUser.uid,
       email: cleanEmail,
       displayName: cleanName,
-      photoURL: null,
+      photoURL: sanitizePhotoUrl(fbUser.photoURL),
       provider: 'email',
-      createdAt: Date.now()
+      createdAt: now
     };
 
-    await setDoc(accountRef, {
-      ...profile,
-      passwordHash,
-      updatedAt: Date.now()
-    });
+    try {
+      await setDoc(
+        doc(db, 'cloud_accounts', uid),
+        {
+          uid: profile.uid,
+          firebaseAuthUid: fbUser.uid,
+          email: profile.email,
+          displayName: profile.displayName,
+          photoURL: profile.photoURL,
+          provider: 'email',
+          createdAt: now,
+          updatedAt: now
+        },
+        { merge: true }
+      );
+    } catch {
+      // Non-blocking if offline
+    }
 
     notifyAuthListeners(profile);
     return profile;
-  } catch (err: any) {
-    if (err?.message?.includes('Există deja')) throw err;
-    const profile: CloudUserProfile = {
-      uid,
-      email: cleanEmail,
-      displayName: cleanName,
-      photoURL: null,
-      provider: 'email',
-      createdAt: Date.now()
-    };
-    notifyAuthListeners(profile);
-    return profile;
+  } catch (fbErr: any) {
+    const code = fbErr?.code || '';
+    if (code === 'auth/email-already-in-use') {
+      throw new Error(
+        'Există deja un cont cu acest email. Folosește tabul „Conectare” sau „Continuă cu Google / Gmail”.'
+      );
+    }
+    if (code === 'auth/weak-password') {
+      throw new Error('Parola este prea slabă. Folosește cel puțin 6 caractere.');
+    }
+    if (code === 'auth/invalid-email') {
+      throw new Error('Te rugăm să introduci o adresă de email validă.');
+    }
+    // Only fall back to legacy Firestore account if Email/Password provider is not enabled yet
+    if (code !== 'auth/operation-not-allowed' && code !== 'auth/configuration-not-found') {
+      throw new Error(fbErr?.message || 'Eroare la crearea contului.');
+    }
   }
+
+  // 2. Legacy fallback when Email/Password provider isn't enabled in Firebase Console yet
+  const passwordHash = await hashPassword(cleanEmail, password);
+  const accountRef = doc(db, 'cloud_accounts', uid);
+  const existingSnap = await getDoc(accountRef);
+  if (existingSnap.exists()) {
+    const data = existingSnap.data();
+    if (data && data.passwordHash) {
+      if (data.passwordHash === passwordHash) {
+        const existingProfile: CloudUserProfile = {
+          uid,
+          email: cleanEmail,
+          displayName: data.displayName || cleanName,
+          photoURL: sanitizePhotoUrl(data.photoURL),
+          provider: data.provider || 'email',
+          createdAt: data.createdAt || Date.now()
+        };
+        notifyAuthListeners(existingProfile);
+        return existingProfile;
+      }
+      throw new Error('Există deja un cont cu acest email. Folosește opțiunea de Autentificare (Login).');
+    }
+    if (data && (data.googleLinked || data.firebaseAuthUid)) {
+      throw new Error(
+        'Există deja un cont Google asociat cu acest email. Folosește butonul „Continuă cu Google / Gmail”.'
+      );
+    }
+  }
+
+  const profile: CloudUserProfile = {
+    uid,
+    email: cleanEmail,
+    displayName: cleanName,
+    photoURL: null,
+    provider: 'email',
+    createdAt: Date.now()
+  };
+
+  await setDoc(accountRef, {
+    ...profile,
+    passwordHash,
+    updatedAt: Date.now()
+  });
+
+  notifyAuthListeners(profile);
+  return profile;
 }
 
 /**
- * Sign in an existing user with Email + Password across any device.
+ * Sign in an existing user with Email + Password using native Firebase Auth,
+ * automatically upgrading legacy Firestore password accounts on first login.
  */
 export async function loginWithEmail(
   email: string,
@@ -528,34 +587,128 @@ export async function loginWithEmail(
   }
 
   const uid = await getDeterministicUidForEmail(cleanEmail);
-  const passwordHash = await hashPassword(cleanEmail, password);
+  const auth = getFirebaseAuth();
 
-  const accountRef = doc(db, 'cloud_accounts', uid);
-  const snap = await getDoc(accountRef);
+  // 1. Try native Firebase Authentication Email/Password first
+  try {
+    const cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
+    const fbUser = cred.user;
+    const baseProfile = await buildUnifiedAuthProfile(fbUser);
+    await migrateFirebaseUidProjectsToUnified(fbUser.uid, baseProfile.uid);
 
-  if (snap.exists()) {
-    const data = snap.data();
-    if (!data.passwordHash) {
-      throw new Error(
-        'Acest cont nu are o parolă setată și este conectat prin Google. Folosește butonul „Continuă cu Google / Gmail”.'
-      );
+    const accountRef = doc(db, 'cloud_accounts', baseProfile.uid);
+    let existingData: any = null;
+    try {
+      const snap = await getDoc(accountRef);
+      existingData = snap.exists() ? snap.data() : null;
+    } catch {
+      // Offline fallback
     }
-    if (data.passwordHash !== passwordHash) {
-      throw new Error('Parola introdusă este incorectă.');
-    }
+
     const profile: CloudUserProfile = {
-      uid,
-      email: cleanEmail,
-      displayName: data.displayName || cleanEmail.split('@')[0],
-      photoURL: sanitizePhotoUrl(data.photoURL),
-      provider: data.provider || 'email',
-      createdAt: data.createdAt || Date.now()
+      ...baseProfile,
+      displayName: existingData?.displayName || baseProfile.displayName,
+      photoURL: baseProfile.photoURL || sanitizePhotoUrl(existingData?.photoURL),
+      createdAt: existingData?.createdAt || baseProfile.createdAt
     };
+
+    try {
+      await setDoc(
+        accountRef,
+        {
+          uid: profile.uid,
+          firebaseAuthUid: fbUser.uid,
+          email: profile.email,
+          displayName: profile.displayName,
+          photoURL: profile.photoURL,
+          provider: profile.provider,
+          createdAt: profile.createdAt,
+          updatedAt: Date.now()
+        },
+        { merge: true }
+      );
+    } catch {
+      // Non-blocking
+    }
+
     notifyAuthListeners(profile);
     return profile;
-  }
+  } catch (fbErr: any) {
+    const code = fbErr?.code || '';
+    const isRecoverableForLegacyCheck =
+      code === 'auth/user-not-found' ||
+      code === 'auth/invalid-credential' ||
+      code === 'auth/operation-not-allowed' ||
+      code === 'auth/configuration-not-found';
 
-  throw new Error('Nu am găsit niciun cont asociat cu acest email. Creează un cont nou în tabul „Cont Nou” sau folosește „Continuă cu Google / Gmail”.');
+    if (!isRecoverableForLegacyCheck) {
+      if (code === 'auth/wrong-password') {
+        throw new Error('Parola introdusă este incorectă.');
+      }
+      if (code === 'auth/too-many-requests') {
+        throw new Error('Prea multe încercări eșuate. Încearcă din nou peste câteva minute.');
+      }
+      throw new Error(fbErr?.message || 'Eroare la autentificare.');
+    }
+
+    // 2. Check legacy Firestore account and transparently migrate to Firebase Auth when possible
+    const passwordHash = await hashPassword(cleanEmail, password);
+    const accountRef = doc(db, 'cloud_accounts', uid);
+    const snap = await getDoc(accountRef);
+
+    if (snap.exists()) {
+      const data = snap.data();
+      if (!data.passwordHash) {
+        throw new Error(
+          'Acest cont nu are o parolă setată și este conectat prin Google. Folosește butonul „Continuă cu Google / Gmail”.'
+        );
+      }
+      if (data.passwordHash !== passwordHash) {
+        throw new Error('Parola introdusă este incorectă.');
+      }
+
+      let migratedAuthUid: string | null = data.firebaseAuthUid || null;
+      if (code !== 'auth/operation-not-allowed' && code !== 'auth/configuration-not-found') {
+        try {
+          const upgraded = await createUserWithEmailAndPassword(auth, cleanEmail, password);
+          migratedAuthUid = upgraded.user.uid;
+          if (data.displayName) {
+            await updateProfile(upgraded.user, { displayName: data.displayName }).catch(() => {});
+          }
+          await setDoc(
+            accountRef,
+            {
+              firebaseAuthUid: migratedAuthUid,
+              updatedAt: Date.now()
+            },
+            { merge: true }
+          );
+        } catch {
+          // Keep working even if Firebase Auth migration is deferred
+        }
+      }
+
+      const profile: CloudUserProfile = {
+        uid,
+        firebaseAuthUid: migratedAuthUid,
+        email: cleanEmail,
+        displayName: data.displayName || cleanEmail.split('@')[0],
+        photoURL: sanitizePhotoUrl(data.photoURL),
+        provider: data.provider || 'email',
+        createdAt: data.createdAt || Date.now()
+      };
+      notifyAuthListeners(profile);
+      return profile;
+    }
+
+    if (code === 'auth/invalid-credential') {
+      throw new Error('Email sau parolă incorectă. Dacă ai folosit Google, apasă „Continuă cu Google / Gmail”.');
+    }
+
+    throw new Error(
+      'Nu am găsit niciun cont asociat cu acest email. Creează un cont nou în tabul „Cont Nou” sau folosește „Continuă cu Google / Gmail”.'
+    );
+  }
 }
 
 /**
@@ -578,7 +731,7 @@ export async function loginWithGoogle(): Promise<CloudUserProfile> {
       throw new Error('Contul Google selectat nu a returnat o adresă de email validă.');
     }
 
-    const baseProfile = await buildUnifiedGoogleProfile(fbUser);
+    const baseProfile = await buildUnifiedAuthProfile(fbUser);
 
     // Migrate any projects that may have been saved under the raw Firebase Auth UID
     await migrateFirebaseUidProjectsToUnified(fbUser.uid, baseProfile.uid);
@@ -713,16 +866,20 @@ export async function listUserCloudProjects(uid: string): Promise<CloudProjectSu
     snap.forEach((docSnap) => {
       const data = docSnap.data();
       if (data && data.name) {
+        const thumbUrl = sanitizePhotoUrl(data.thumbnailStorageUrl);
         cloudList.push({
           id: docSnap.id,
           uid,
+          ownerAuthUid: data.ownerAuthUid || null,
           name: data.name,
           createdAt: Number(data.createdAt) || Date.now(),
           updatedAt: Number(data.updatedAt) || Date.now(),
           modelsCount: Number(data.modelsCount) || 0,
           appliancesCount: Number(data.appliancesCount) || 0,
           roomSummary: data.roomSummary || '',
-          thumbnailDataUrl: data.thumbnailDataUrl || null,
+          thumbnailDataUrl: thumbUrl || data.thumbnailDataUrl || null,
+          thumbnailStorageUrl: thumbUrl,
+          storageAssetPaths: Array.isArray(data.storageAssetPaths) ? data.storageAssetPaths : [],
           chunkCount: Number(data.chunkCount) || 0,
           totalBytes: Number(data.totalBytes) || 0
         });
@@ -759,18 +916,34 @@ export async function saveUserCloudProject(
 
   options?.onProgress?.(5, 'Se pregătește arhiva proiectului 3D...');
 
+  const now = Date.now();
   const payloadWithMeta = {
     ...workspacePayload,
     cloudProjectId: projectId,
     cloudProjectName: cleanName,
-    savedAt: Date.now()
+    savedAt: now
   };
 
-  const payloadJson = JSON.stringify(payloadWithMeta);
-  const totalBytes = payloadJson.length;
+  const fullInlineJson = JSON.stringify(payloadWithMeta);
+
+  // Offload heavy binary .glb models, uploaded textures, and large thumbnails to Firebase Storage
+  const authUid = typeof window !== 'undefined' ? getFirebaseAuth().currentUser?.uid || null : null;
+  const storageOwnerSegment = authUid || uid;
+  const offload = await offloadWorkspaceAssetsToStorage(
+    app,
+    `users/${storageOwnerSegment}/projects/${projectId}`,
+    payloadWithMeta,
+    {
+      thumbnailDataUrl: options?.thumbnailDataUrl || null,
+      onProgress: options?.onProgress
+    }
+  );
+
+  const cloudPayloadJson = JSON.stringify(offload.payload);
+  const totalBytes = fullInlineJson.length;
   const chunks: string[] = [];
-  for (let offset = 0; offset < payloadJson.length; offset += CHUNK_CHAR_SIZE) {
-    chunks.push(payloadJson.slice(offset, offset + CHUNK_CHAR_SIZE));
+  for (let offset = 0; offset < cloudPayloadJson.length; offset += CHUNK_CHAR_SIZE) {
+    chunks.push(cloudPayloadJson.slice(offset, offset + CHUNK_CHAR_SIZE));
   }
 
   const rc = workspacePayload?.roomConfig;
@@ -778,10 +951,10 @@ export async function saveUserCloudProject(
     ? `${rc.width || rc.widthCm || 400} × ${rc.depth || rc.lengthCm || 300} × ${rc.height || rc.heightCm || 260} cm`
     : 'Scenă 3D CAD';
 
-  const now = Date.now();
   const summary: CloudProjectSummary = {
     id: projectId,
     uid,
+    ...(authUid ? { ownerAuthUid: authUid } : {}),
     name: cleanName,
     createdAt: now,
     updatedAt: now,
@@ -792,14 +965,21 @@ export async function saveUserCloudProject(
       ? workspacePayload.appliances.length
       : 0,
     roomSummary,
-    thumbnailDataUrl: options?.thumbnailDataUrl || null,
+    thumbnailDataUrl: offload.thumbnailStorageUrl ? null : options?.thumbnailDataUrl || null,
+    thumbnailStorageUrl: offload.thumbnailStorageUrl,
+    storageAssetPaths: offload.storageAssetPaths.slice(0, 100),
     chunkCount: chunks.length,
     totalBytes
   };
 
-  await cacheProjectLocally(uid, summary, payloadJson);
+  await cacheProjectLocally(
+    uid,
+    { ...summary, thumbnailDataUrl: offload.thumbnailStorageUrl || options?.thumbnailDataUrl || null },
+    fullInlineJson
+  );
 
-  options?.onProgress?.(20, `Se încarcă în Cloud (${chunks.length} pachete)...`);
+  const startPct = offload.usedStorage ? 48 : 20;
+  options?.onProgress?.(startPct, `Se încarcă metadatele în Cloud (${chunks.length} pachete)...`);
 
   const BATCH_SIZE = 4;
   for (let i = 0; i < chunks.length; i += BATCH_SIZE) {
@@ -815,7 +995,10 @@ export async function saveUserCloudProject(
         });
       })
     );
-    const pct = Math.min(92, Math.round(20 + ((i + batch.length) / Math.max(1, chunks.length)) * 72));
+    const pct = Math.min(
+      92,
+      Math.round(startPct + ((i + batch.length) / Math.max(1, chunks.length)) * (92 - startPct))
+    );
     options?.onProgress?.(pct, `Sincronizare Cloud: ${pct}%`);
   }
 
@@ -825,7 +1008,10 @@ export async function saveUserCloudProject(
   setActiveCloudProjectMeta({ id: projectId, name: cleanName });
   options?.onProgress?.(100, 'Proiect salvat cu succes în Cloud!');
 
-  return summary;
+  return {
+    ...summary,
+    thumbnailDataUrl: offload.thumbnailStorageUrl || options?.thumbnailDataUrl || null
+  };
 }
 
 export async function loadUserCloudProject(
@@ -867,16 +1053,20 @@ export async function loadUserCloudProject(
   }
 
   const data = projectSnap.data();
+  const thumbUrl = sanitizePhotoUrl(data.thumbnailStorageUrl);
   const summary: CloudProjectSummary = {
     id: projectSnap.id,
     uid,
+    ownerAuthUid: data.ownerAuthUid || null,
     name: data.name || 'Proiect 3D',
     createdAt: Number(data.createdAt) || Date.now(),
     updatedAt: Number(data.updatedAt) || Date.now(),
     modelsCount: Number(data.modelsCount) || 0,
     appliancesCount: Number(data.appliancesCount) || 0,
     roomSummary: data.roomSummary || '',
-    thumbnailDataUrl: data.thumbnailDataUrl || null,
+    thumbnailDataUrl: thumbUrl || data.thumbnailDataUrl || null,
+    thumbnailStorageUrl: thumbUrl,
+    storageAssetPaths: Array.isArray(data.storageAssetPaths) ? data.storageAssetPaths : [],
     chunkCount: Number(data.chunkCount) || 0,
     totalBytes: Number(data.totalBytes) || 0
   };
@@ -911,9 +1101,11 @@ export async function loadUserCloudProject(
     throw new Error('Datele proiectului sunt goale sau incomplete.');
   }
 
-  onProgress?.(85, 'Se reconstruiește scena 3D CAD...');
-  const payload = JSON.parse(fullJson);
-  await cacheProjectLocally(uid, summary, fullJson);
+  const rawPayload = JSON.parse(fullJson);
+  const payload = await hydrateWorkspaceAssetsFromStorage(app, rawPayload, onProgress);
+
+  onProgress?.(88, 'Se reconstruiește scena 3D CAD...');
+  await cacheProjectLocally(uid, summary, JSON.stringify(payload));
   setActiveCloudProjectMeta({ id: summary.id, name: summary.name });
   onProgress?.(100, 'Proiect încărcat cu succes!');
 
@@ -946,6 +1138,13 @@ export async function deleteUserCloudProject(uid: string, projectId: string): Pr
   if (!uid || !projectId) return;
   await deleteCachedProjectLocally(uid, projectId);
   try {
+    const projectRef = doc(db, 'users', uid, 'projects', projectId);
+    const projectSnap = await getDoc(projectRef);
+    const assetPaths = projectSnap.exists() ? projectSnap.data()?.storageAssetPaths : [];
+    if (Array.isArray(assetPaths) && assetPaths.length > 0) {
+      await deleteProjectStorageAssets(app, assetPaths);
+    }
+
     const chunksCol = collection(db, 'users', uid, 'projects', projectId, 'chunks');
     const chunksSnap = await getDocs(chunksCol);
     const deletePromises: Promise<void>[] = [];
@@ -953,7 +1152,7 @@ export async function deleteUserCloudProject(uid: string, projectId: string): Pr
       deletePromises.push(deleteDoc(cDoc.ref));
     });
     await Promise.all(deletePromises);
-    await deleteDoc(doc(db, 'users', uid, 'projects', projectId));
+    await deleteDoc(projectRef);
   } catch (err) {
     console.warn('Delete cloud project warning:', err);
   }
@@ -965,7 +1164,7 @@ export async function deleteUserCloudProject(uid: string, projectId: string): Pr
 
 /**
  * Generate a Public Read-Only Share Link for Clients / Collaborators.
- * Saves project payload into `shared_projects/{shareId}` with chunking for large models.
+ * Offloads heavy assets to Firebase Storage when available and saves lightweight metadata/chunks to Firestore.
  */
 export async function createPublicSharedProject(
   projectName: string,
@@ -979,18 +1178,30 @@ export async function createPublicSharedProject(
   const cleanName = (projectName || 'Proiect Mobilier 3D').trim();
   const shareId = `sh_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
-  options?.onProgress?.(10, 'Se pregătește linkul de prezentare 3D...');
+  options?.onProgress?.(8, 'Se pregătește linkul de prezentare 3D...');
 
+  const now = Date.now();
   const payloadWithMeta = {
     ...workspacePayload,
     isSharedReadOnly: true,
     shareId,
     shareTitle: cleanName,
-    sharedAt: Date.now()
+    sharedAt: now
   };
 
-  const payloadJson = JSON.stringify(payloadWithMeta);
-  const totalBytes = payloadJson.length;
+  const fullInlineLength = JSON.stringify(payloadWithMeta).length;
+  const offload = await offloadWorkspaceAssetsToStorage(
+    app,
+    `shared_projects/${shareId}`,
+    payloadWithMeta,
+    {
+      thumbnailDataUrl: options?.thumbnailDataUrl || null,
+      onProgress: options?.onProgress
+    }
+  );
+
+  const payloadJson = JSON.stringify(offload.payload);
+  const totalBytes = fullInlineLength;
   const chunks: string[] = [];
   for (let offset = 0; offset < payloadJson.length; offset += CHUNK_CHAR_SIZE) {
     chunks.push(payloadJson.slice(offset, offset + CHUNK_CHAR_SIZE));
@@ -1001,18 +1212,24 @@ export async function createPublicSharedProject(
     ? `${rc.width || rc.widthCm || 400} × ${rc.depth || rc.lengthCm || 300} × ${rc.height || rc.heightCm || 260} cm`
     : 'Scenă 3D CAD';
 
+  const authUid = typeof window !== 'undefined' ? getFirebaseAuth().currentUser?.uid || null : null;
+
   const summary = {
     id: shareId,
+    ...(authUid ? { ownerAuthUid: authUid } : {}),
     name: cleanName,
     authorName: options?.authorName || 'Designer',
-    createdAt: Date.now(),
+    createdAt: now,
     roomSummary,
-    thumbnailDataUrl: options?.thumbnailDataUrl || null,
+    thumbnailDataUrl: offload.thumbnailStorageUrl ? null : options?.thumbnailDataUrl || null,
+    thumbnailStorageUrl: offload.thumbnailStorageUrl,
+    storageAssetPaths: offload.storageAssetPaths.slice(0, 100),
     chunkCount: chunks.length,
     totalBytes
   };
 
-  options?.onProgress?.(30, `Se generează spațiul cloud (${chunks.length} pachete)...`);
+  const startPct = offload.usedStorage ? 48 : 30;
+  options?.onProgress?.(startPct, `Se generează spațiul cloud (${chunks.length} pachete)...`);
 
   const BATCH_SIZE = 4;
   for (let i = 0; i < chunks.length; i += BATCH_SIZE) {
@@ -1025,14 +1242,18 @@ export async function createPublicSharedProject(
         return setDoc(chunkRef, { index: chunkIndex, data: chunkStr });
       })
     );
-    const pct = Math.min(92, Math.round(30 + ((i + batch.length) / Math.max(1, chunks.length)) * 62));
+    const pct = Math.min(
+      92,
+      Math.round(startPct + ((i + batch.length) / Math.max(1, chunks.length)) * (92 - startPct))
+    );
     options?.onProgress?.(pct, `Publicare link client: ${pct}%`);
   }
 
   const shareDocRef = doc(db, 'shared_projects', shareId);
   await setDoc(shareDocRef, summary, { merge: true });
 
-  const origin = typeof window !== 'undefined' ? window.location.origin : 'https://bucatarie-3d-viewer.web.app';
+  const origin =
+    typeof window !== 'undefined' ? window.location.origin : 'https://bucatarie-3d-viewer.web.app';
   const shareUrl = `${origin}/?share=${shareId}`;
 
   options?.onProgress?.(100, 'Link public generat!');
@@ -1080,10 +1301,13 @@ export async function loadPublicSharedProject(
     throw new Error('Datele proiectului partajat sunt goale.');
   }
 
-  onProgress?.(85, 'Se inițializează vizualizarea 3D...');
-  const payload = JSON.parse(fullJson);
+  const rawPayload = JSON.parse(fullJson);
+  const payload = await hydrateWorkspaceAssetsFromStorage(app, rawPayload, onProgress);
+
+  onProgress?.(88, 'Se inițializează vizualizarea 3D...');
   onProgress?.(100, 'Scenă 3D pregătită!');
 
   return { summary, payload };
 }
+
 

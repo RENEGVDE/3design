@@ -14,7 +14,7 @@ import {
   getSpecTitle,
   formatPartDimsText
 } from '../i18n/translations';
-import { writePersistedData, readPersistedData } from '../utils/storage';
+import { readPersistedData } from '../utils/storage';
 import {
   DEFAULT_WHITE_HEX,
   FINISH_MODES,
@@ -55,6 +55,9 @@ import {
 } from '../utils/furnitureCadEngine';
 import { useSceneHistory } from '../hooks/useSceneHistory';
 import { useViewerShortcuts } from '../hooks/useViewerShortcuts';
+import { useCloudSync } from '../hooks/useCloudSync';
+import { useWorkspacePersistence } from '../hooks/useWorkspacePersistence';
+import { useSceneCollisions } from '../hooks/useSceneCollisions';
 import {
   applyDefaultWhiteToMesh,
   applyMatEntryToMesh
@@ -93,11 +96,7 @@ const UserProfileModal = lazy(() => import('./UserProfileModal'));
 const PhotorealRenderModal = lazy(() => import('./PhotorealRenderModal'));
 const ShareProjectModal = lazy(() => import('./ShareProjectModal'));
 import {
-  CloudUserProfile,
   CloudProjectSummary,
-  subscribeToAuthChanges,
-  getActiveCloudProjectMeta,
-  setActiveCloudProjectMeta,
   loadPublicSharedProject
 } from '../utils/firebaseCloud';
 import { calculateMagneticSnap } from '../utils/magneticSnapping';
@@ -136,7 +135,7 @@ function easeInOutCubic(t) {
   return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
 }
 
-export default function KitchenViewer() {
+export default function FurnitureStudioViewer() {
   const canvasContainerRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<any>(null);
 
@@ -179,10 +178,7 @@ export default function KitchenViewer() {
   const [technicalReportOpen, setTechnicalReportOpen] = useState(false);
   const [userProfileModalOpen, setUserProfileModalOpen] = useState(false);
   const [photorealRenderOpen, setPhotorealRenderOpen] = useState(false);
-  const [currentUser, setCurrentUser] = useState<CloudUserProfile | null>(null);
-  const [activeCloudProject, setActiveCloudProject] = useState<{ id: string; name: string } | null>(
-    null
-  );
+  const [collisionPanelOpen, setCollisionPanelOpen] = useState(false);
   const [shareModalOpen, setShareModalOpen] = useState(false);
   const [isSharedReadOnly, setIsSharedReadOnly] = useState(false);
   const [sharedMeta, setSharedMeta] = useState<{
@@ -191,14 +187,6 @@ export default function KitchenViewer() {
     createdAt?: any;
   } | null>(null);
   const [sharedLoadingProgress, setSharedLoadingProgress] = useState<string | null>(null);
-
-  useEffect(() => {
-    setActiveCloudProject(getActiveCloudProjectMeta());
-    const unsub = subscribeToAuthChanges((u) => {
-      setCurrentUser(u);
-    });
-    return () => unsub();
-  }, []);
 
   const [lightState, setLightState] = useState(INITIAL_LIGHT_STATE);
   const [showLightOrb, setShowLightOrb] = useState(false);
@@ -334,66 +322,80 @@ export default function KitchenViewer() {
 
   const syncPartsMetaToReact = useCallback(() => {}, []);
 
-  const persistWorkspace = useCallback((overrides: any = {}) => {
+  const handleGetWorkspacePayloadForCloud = useCallback(() => {
+    const cleanMaterials = (stateRef.current.materials || materials || []).map((m: any) => ({
+      ...m,
+      texture: null
+    }));
+    const fullImportedModels = (stateRef.current.importedModels || []).map((im: any) => ({
+      ...im,
+      b64Data: im.b64Data || glbBinaryCacheRef.current.get(im.id) || null
+    }));
+    return {
+      format: '3design_cad_project',
+      version: '2.0',
+      savedAt: new Date().toISOString(),
+      lang: stateRef.current.lang || lang,
+      roomConfig: stateRef.current.roomConfig,
+      appliances: stateRef.current.appliances,
+      activeMatId: stateRef.current.activeMatId || activeMatId,
+      materials: cleanMaterials,
+      lightState: stateRef.current.lightState || lightState,
+      importedModels: fullImportedModels
+    };
+  }, [lang, activeMatId, materials, lightState]);
+
+  const handleCaptureCloudThumbnail = useCallback((): string | null => {
     const ctx = sceneRef.current;
-    if (!ctx || ctx.isRestoring) return;
-
-    const curLang = overrides.lang ?? stateRef.current.lang;
-    const curMats = overrides.materials ?? stateRef.current.materials;
-    const curActiveId = overrides.activeMatId ?? stateRef.current.activeMatId;
-    const curLight = overrides.lightState ?? stateRef.current.lightState;
-    const curImported =
-      overrides.importedModels ?? stateRef.current.importedModels;
-
-    const serializedMats = curMats.map((m) => ({
-      id: m.id,
-      name: m.name,
-      type: m.type,
-      colorHex: m.colorHex,
-      dataUrl: m.dataUrl || null,
-      thumbCss: m.thumbCss,
-      scale: m.scale,
-      rotate90: m.rotate90,
-      finishIdx: m.finishIdx
-    }));
-
-    const serializedImported = (curImported || []).map((im) => ({
-      id: im.id,
-      name: im.name,
-      b64Data: im.b64Data || glbBinaryCacheRef.current.get(im.id) || null,
-      position: im.position,
-      rotationYDeg: im.rotationYDeg,
-      scale: im.scale,
-      subParts: im.subParts,
-      isParametric: Boolean(im.isParametric),
-      parametricConfig: im.parametricConfig || null,
-      isCadAssembly: Boolean(im.isCadAssembly),
-      cadAssembly: im.cadAssembly || null,
-      panelCuttingList: im.panelCuttingList || null
-    }));
-
-    const partAssignments = {};
-    const openParts = {};
-    for (const spec of ctx.payload.specs) {
-      const item = ctx.interactiveMap[spec.id];
-      if (item) {
-        if (item.assignedMatId) partAssignments[spec.id] = item.assignedMatId;
-        if (item.isOpen) openParts[spec.id] = true;
-      }
+    if (!ctx || !ctx.renderer || !ctx.scene || !ctx.camera) return null;
+    try {
+      ctx.renderer.render(ctx.scene, ctx.camera);
+      const srcCanvas = ctx.renderer.domElement;
+      const thumbCanvas = document.createElement('canvas');
+      thumbCanvas.width = 360;
+      thumbCanvas.height = 220;
+      const c2d = thumbCanvas.getContext('2d');
+      if (!c2d) return null;
+      c2d.drawImage(srcCanvas, 0, 0, thumbCanvas.width, thumbCanvas.height);
+      return thumbCanvas.toDataURL('image/jpeg', 0.65);
+    } catch {
+      return null;
     }
-
-    writePersistedData({
-      version: 1,
-      lang: curLang,
-      activeCustomMatId: curActiveId,
-      materials: serializedMats,
-      partAssignments,
-      staticZoneAssignments: { ...ctx.staticZoneAssignments },
-      openParts,
-      lightState: { ...curLight },
-      importedModels: serializedImported
-    });
   }, []);
+
+  const {
+    currentUser,
+    activeCloudProject,
+    setActiveCloudProject,
+    hasUnsavedCloudChanges,
+    cloudSyncStatus,
+    lastCloudSavedAt,
+    cloudAutosaveEnabled,
+    setCloudAutosaveEnabled,
+    markCloudDirty,
+    markCloudSynced,
+    triggerQuickCloudSave
+  } = useCloudSync({
+    isSharedReadOnly,
+    onGetWorkspacePayload: handleGetWorkspacePayloadForCloud,
+    onCaptureThumbnailDataUrl: handleCaptureCloudThumbnail,
+    onShowToast: showToast,
+    lang
+  });
+
+  const { persistWorkspace } = useWorkspacePersistence(
+    sceneRef,
+    stateRef,
+    glbBinaryCacheRef,
+    markCloudDirty
+  );
+
+  const collisionIssues = useSceneCollisions(
+    sceneRef,
+    importedModels,
+    appliances,
+    roomConfig
+  );
 
   const captureSnapshot = useCallback((desc = '') => {
     const ctx = sceneRef.current;
@@ -4284,7 +4286,6 @@ export default function KitchenViewer() {
     setRoomConfig(DEFAULT_ROOM_CONFIG);
     stateRef.current.roomConfig = DEFAULT_ROOM_CONFIG;
     setActiveCloudProject(null);
-    setActiveCloudProjectMeta(null);
 
     persistWorkspace({
       importedModels: [],
@@ -4301,48 +4302,7 @@ export default function KitchenViewer() {
           ? '🆕 Новый проект создан! Пространство готово.'
           : '🆕 New project created! Architectural space is ready.'
     );
-  }, [lang, persistWorkspace, showToast]);
-
-  const handleGetWorkspacePayloadForCloud = useCallback(() => {
-    const cleanMaterials = (stateRef.current.materials || materials || []).map((m: any) => ({
-      ...m,
-      texture: null
-    }));
-    const fullImportedModels = (stateRef.current.importedModels || []).map((im: any) => ({
-      ...im,
-      b64Data: im.b64Data || glbBinaryCacheRef.current.get(im.id) || null
-    }));
-    return {
-      format: '3design_cad_project',
-      version: '2.0',
-      savedAt: new Date().toISOString(),
-      lang: stateRef.current.lang || lang,
-      roomConfig: stateRef.current.roomConfig,
-      appliances: stateRef.current.appliances,
-      activeMatId: stateRef.current.activeMatId || activeMatId,
-      materials: cleanMaterials,
-      lightState: stateRef.current.lightState || lightState,
-      importedModels: fullImportedModels
-    };
-  }, [lang, activeMatId, materials, lightState]);
-
-  const handleCaptureCloudThumbnail = useCallback((): string | null => {
-    const ctx = sceneRef.current;
-    if (!ctx || !ctx.renderer || !ctx.scene || !ctx.camera) return null;
-    try {
-      ctx.renderer.render(ctx.scene, ctx.camera);
-      const srcCanvas = ctx.renderer.domElement;
-      const thumbCanvas = document.createElement('canvas');
-      thumbCanvas.width = 360;
-      thumbCanvas.height = 220;
-      const c2d = thumbCanvas.getContext('2d');
-      if (!c2d) return null;
-      c2d.drawImage(srcCanvas, 0, 0, thumbCanvas.width, thumbCanvas.height);
-      return thumbCanvas.toDataURL('image/jpeg', 0.65);
-    } catch {
-      return null;
-    }
-  }, []);
+  }, [lang, persistWorkspace, setActiveCloudProject, showToast]);
 
   const handleApplyCloudProject = useCallback(
     async (proj: any, summary: CloudProjectSummary) => {
@@ -4455,17 +4415,15 @@ export default function KitchenViewer() {
         stateRef.current.importedModels = restoredModels;
       }
 
-      setActiveCloudProject({ id: summary.id, name: summary.name });
-      setActiveCloudProjectMeta({ id: summary.id, name: summary.name });
-
       persistWorkspace({
         importedModels: restoredModels,
         roomConfig: proj.roomConfig || DEFAULT_ROOM_CONFIG,
         appliances: proj.appliances || [],
         materials: hydratedMats
       });
+      markCloudSynced({ id: summary.id, name: summary.name });
     },
-    [mountParsedGlbIntoScene, persistWorkspace]
+    [markCloudSynced, mountParsedGlbIntoScene, persistWorkspace]
   );
 
   // Auto-detect and load client 3D presentation link from URL query params (?share=... or ?p=...)
@@ -5334,12 +5292,80 @@ export default function KitchenViewer() {
         onExportSceneObj={handleExportSceneObj}
         currentUser={currentUser}
         activeCloudProjectName={activeCloudProject?.name || null}
+        hasUnsavedCloudChanges={hasUnsavedCloudChanges}
+        cloudSyncStatus={cloudSyncStatus}
+        cloudAutosaveEnabled={cloudAutosaveEnabled}
+        onQuickCloudSave={triggerQuickCloudSave}
+        collisionCount={collisionIssues.length}
+        onToggleCollisionPanel={() => setCollisionPanelOpen((v) => !v)}
         onOpenUserProfile={() => setUserProfileModalOpen(true)}
         onOpenPhotorealRender={() => setPhotorealRenderOpen(true)}
         onOpenShareModal={() => setShareModalOpen(true)}
         isSharedReadOnly={isSharedReadOnly}
         sharedMeta={sharedMeta}
       />
+
+      {/* Live 3D Collision & Clearance Diagnostics Panel */}
+      {collisionPanelOpen && collisionIssues.length > 0 && (
+        <div className="fixed top-[60px] right-4 z-[95] w-[340px] max-w-[92vw] rounded-xl border border-amber-500/40 bg-[#0F1115]/95 p-3 text-[#F5F7FA] shadow-[0_12px_36px_rgba(0,0,0,0.65)] backdrop-blur-md print:hidden">
+          <div className="mb-2 flex items-center justify-between border-b border-white/[0.08] pb-2">
+            <div className="flex items-center gap-2 text-[12px] font-semibold text-amber-300">
+              <span>⚠️</span>
+              <span>
+                {lang === 'ro'
+                  ? `Verificare Coliziuni & Gabarit (${collisionIssues.length})`
+                  : lang === 'ru'
+                  ? `Проверка коллизий и зазоров (${collisionIssues.length})`
+                  : `Collision & Clearance Check (${collisionIssues.length})`}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setCollisionPanelOpen(false)}
+              className="rounded px-1.5 py-0.5 text-[11px] text-[#9BA3AE] transition hover:bg-white/10 hover:text-white"
+            >
+              ✕
+            </button>
+          </div>
+          <div className="flex max-h-[260px] flex-col gap-1.5 overflow-y-auto pr-0.5">
+            {collisionIssues.map((issue) => {
+              const msg =
+                lang === 'ro'
+                  ? issue.messageRo
+                  : lang === 'ru'
+                  ? issue.messageRu
+                  : issue.messageEn;
+              const isError = issue.severity === 'error';
+              return (
+                <button
+                  key={issue.id}
+                  type="button"
+                  onClick={() => {
+                    const isGlb = importedModels.some((m: any) => m.id === issue.subjectId);
+                    if (isGlb) {
+                      setSelectedGlbId(issue.subjectId);
+                      setSelectedApplianceId(null);
+                    } else {
+                      setSelectedApplianceId(issue.subjectId);
+                      setSelectedGlbId(null);
+                    }
+                  }}
+                  className={`flex w-full items-start gap-2 rounded-lg border px-2.5 py-2 text-left text-[11.5px] leading-snug transition ${
+                    isError
+                      ? 'border-red-500/30 bg-red-950/35 text-red-100 hover:bg-red-950/55'
+                      : 'border-amber-500/30 bg-amber-950/30 text-amber-100 hover:bg-amber-950/50'
+                  }`}
+                >
+                  <span className="mt-0.5 shrink-0 text-[11px]">
+                    {isError ? '🔴' : '🟡'}
+                  </span>
+                  <span className="flex-1">{msg}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* 3D Tape Measure Floating HUD */}
       {dimsEnabled && dimMode === 'tape' && (
@@ -6398,6 +6424,11 @@ export default function KitchenViewer() {
             lang={lang}
             currentUser={currentUser}
             activeCloudProject={activeCloudProject}
+            hasUnsavedCloudChanges={hasUnsavedCloudChanges}
+            cloudAutosaveEnabled={cloudAutosaveEnabled}
+            lastCloudSavedAt={lastCloudSavedAt}
+            onToggleCloudAutosave={setCloudAutosaveEnabled}
+            onCloudProjectSaved={(proj) => markCloudSynced(proj)}
             onGetWorkspacePayload={handleGetWorkspacePayloadForCloud}
             onCaptureThumbnailDataUrl={handleCaptureCloudThumbnail}
             onApplyCloudProject={handleApplyCloudProject}

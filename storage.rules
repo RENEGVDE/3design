@@ -1,0 +1,33 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidAssetSize() {
+      return request.resource.size > 0 && request.resource.size <= 50 * 1024 * 1024;
+    }
+
+    // Private per-user 3D models, textures, and thumbnails
+    // Stored under users/{firebaseAuthUid}/projects/{projectId}/assets/{assetId}
+    match /users/{authUid}/projects/{projectId}/assets/{assetId} {
+      allow read: if isSignedIn() && request.auth.uid == authUid;
+      allow write: if isSignedIn() && request.auth.uid == authUid && isValidAssetSize();
+      allow delete: if isSignedIn() && request.auth.uid == authUid;
+    }
+
+    // Public read-only shared 3D presentation assets
+    match /shared_projects/{shareId}/assets/{assetId} {
+      allow read: if true;
+      allow write: if isSignedIn() && isValidAssetSize();
+      allow delete: if false;
+    }
+
+    // Deny everything else by default
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

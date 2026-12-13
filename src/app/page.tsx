@@ -1,6 +1,6 @@
 import React from 'react';
-import KitchenViewer from '../components/KitchenViewer';
+import FurnitureStudioViewer from '../components/FurnitureStudioViewer';
 
 export default function HomePage() {
-  return <KitchenViewer />;
+  return <FurnitureStudioViewer />;
 }

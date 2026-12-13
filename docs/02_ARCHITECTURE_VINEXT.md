@@ -38,10 +38,10 @@
     ├── app/                         # Next.js / Vinext App Router
     │   ├── layout.tsx               # Root HTML layout & metadata
     │   ├── globals.css              # Complete responsive UI & glassmorphism styles
-    │   └── page.tsx                 # "/" route -> renders <KitchenViewer />
+    │   └── page.tsx                 # "/" route -> renders <FurnitureStudioViewer />
     │
     ├── components/                  # Modular React UI & 3D Components (.tsx)
-    │   ├── KitchenViewer.tsx        # Main 3D scene orchestrator, raycasting, state, history & render loop
+    │   ├── FurnitureStudioViewer.tsx # Main 3D scene orchestrator, raycasting, state, history & render loop
     │   ├── TopBar.tsx               # Header bar, Undo/Redo, language switcher (RO/EN/RU), dims toggle
     │   ├── BazisModelTreePanel.tsx  # БАЗИС Model structural tree, exploded assembly slider & fasteners
     │   ├── TechnicalReportModal.tsx # БАЗИС Manufacturing Suite (BOM, 2D Raskroy, Blueprints, CNC)
@@ -95,8 +95,8 @@ Every commit pushed to the `main` branch triggers `.github/workflows/deploy.yml`
 ### Adding a New Sidebar Control Section
 1. Create a new component in `src/components/MyNewSection.jsx`.
 2. Add any new UI labels to `src/i18n/translations.js` under `en`, `ru`, and `ro`.
-3. Import and render `<MyNewSection />` inside `<aside id="side-panel">` in `src/components/KitchenViewer.jsx`.
-4. If the new feature has user state that should survive a page refresh (`F5`), include its state key inside `persistWorkspace()` and the `readPersistedData()` restoration block in `src/components/KitchenViewer.jsx`.
+3. Import and render `<MyNewSection />` inside `<aside id="side-panel">` in `src/components/FurnitureStudioViewer.tsx`.
+4. If the new feature has user state that should survive a page refresh (`F5`), include its state key inside `persistWorkspace()` and the `readPersistedData()` restoration block in `src/components/FurnitureStudioViewer.tsx`.
 
 ### Commands
 ```bash
