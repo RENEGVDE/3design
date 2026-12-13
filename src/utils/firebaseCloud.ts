@@ -49,14 +49,19 @@ function sanitizePhotoUrl(url?: string | null): string | null {
   }
 }
 
-function mapFirebaseUserToProfile(fbUser: FirebaseUser, fallbackCreatedAt?: number): CloudUserProfile {
+async function buildUnifiedGoogleProfile(
+  fbUser: FirebaseUser,
+  fallbackCreatedAt?: number
+): Promise<CloudUserProfile> {
   const email = normalizeEmail(fbUser.email || '');
+  const unifiedUid = await getDeterministicUidForEmail(email);
   const displayName = (fbUser.displayName || email.split('@')[0] || 'User').trim();
   const createdMs = fbUser.metadata?.creationTime
     ? Date.parse(fbUser.metadata.creationTime) || fallbackCreatedAt || Date.now()
     : fallbackCreatedAt || Date.now();
   return {
-    uid: fbUser.uid,
+    uid: unifiedUid,
+    firebaseAuthUid: fbUser.uid,
     email,
     displayName,
     photoURL: sanitizePhotoUrl(fbUser.photoURL),
@@ -67,6 +72,7 @@ function mapFirebaseUserToProfile(fbUser: FirebaseUser, fallbackCreatedAt?: numb
 
 export interface CloudUserProfile {
   uid: string;
+  firebaseAuthUid?: string | null;
   email: string;
   displayName: string;
   photoURL?: string | null;
@@ -304,6 +310,71 @@ export function setActiveCloudProjectMeta(meta: { id: string; name: string } | n
   }
 }
 
+const migratedFirebaseUids = new Set<string>();
+
+/**
+ * Migrate any projects previously stored under a raw Firebase Auth UID into
+ * the unified email-based UID so manual and Google sign-in share one project library.
+ */
+async function migrateFirebaseUidProjectsToUnified(
+  firebaseAuthUid: string,
+  unifiedUid: string
+): Promise<void> {
+  if (!firebaseAuthUid || !unifiedUid || firebaseAuthUid === unifiedUid) return;
+  const migrationKey = `${firebaseAuthUid}->${unifiedUid}`;
+  if (migratedFirebaseUids.has(migrationKey)) return;
+  migratedFirebaseUids.add(migrationKey);
+
+  // 1. Migrate local IndexedDB cached projects if any
+  try {
+    const localLegacyProjects = await getCachedProjectsForUser(firebaseAuthUid);
+    for (const proj of localLegacyProjects) {
+      const payloadJson = await getCachedProjectPayload(firebaseAuthUid, proj.id);
+      if (payloadJson) {
+        await cacheProjectLocally(unifiedUid, { ...proj, uid: unifiedUid }, payloadJson);
+      }
+      await deleteCachedProjectLocally(firebaseAuthUid, proj.id);
+    }
+  } catch {
+    // Ignore local cache migration errors
+  }
+
+  // 2. Migrate Firestore projects and chunks if any exist under the raw Firebase Auth UID
+  try {
+    const legacyProjectsCol = collection(db, 'users', firebaseAuthUid, 'projects');
+    const legacySnap = await getDocs(legacyProjectsCol);
+    if (legacySnap.empty) return;
+
+    for (const legacyDoc of legacySnap.docs) {
+      const projectId = legacyDoc.id;
+      const legacyData = legacyDoc.data();
+      const targetProjectRef = doc(db, 'users', unifiedUid, 'projects', projectId);
+      const targetSnap = await getDoc(targetProjectRef);
+
+      const legacyChunksCol = collection(db, 'users', firebaseAuthUid, 'projects', projectId, 'chunks');
+      const legacyChunksSnap = await getDocs(legacyChunksCol);
+
+      if (!targetSnap.exists()) {
+        await Promise.all(
+          legacyChunksSnap.docs.map((chunkDoc) =>
+            setDoc(
+              doc(db, 'users', unifiedUid, 'projects', projectId, 'chunks', chunkDoc.id),
+              chunkDoc.data()
+            )
+          )
+        );
+        await setDoc(targetProjectRef, { ...legacyData, uid: unifiedUid }, { merge: true });
+      }
+
+      // Remove migrated copies from the legacy raw-UID path
+      await Promise.all(legacyChunksSnap.docs.map((chunkDoc) => deleteDoc(chunkDoc.ref)));
+      await deleteDoc(legacyDoc.ref);
+    }
+  } catch (err) {
+    console.warn('Legacy Firebase UID project migration warning:', err);
+  }
+}
+
 let firebaseAuthObserverInitialized = false;
 
 function ensureFirebaseAuthObserver() {
@@ -311,19 +382,37 @@ function ensureFirebaseAuthObserver() {
   firebaseAuthObserverInitialized = true;
   try {
     const auth = getFirebaseAuth();
-    onAuthStateChanged(auth, (fbUser) => {
+    onAuthStateChanged(auth, async (fbUser) => {
       if (fbUser && fbUser.email) {
         const persisted = getPersistedCloudUser();
-        const profile = mapFirebaseUserToProfile(fbUser, persisted?.createdAt);
-        // Preserve custom edited displayName if stored for the same uid
-        if (persisted && persisted.uid === profile.uid && persisted.displayName) {
-          profile.displayName = persisted.displayName;
+        const baseProfile = await buildUnifiedGoogleProfile(fbUser, persisted?.createdAt);
+
+        await migrateFirebaseUidProjectsToUnified(fbUser.uid, baseProfile.uid);
+
+        try {
+          const accountRef = doc(db, 'cloud_accounts', baseProfile.uid);
+          const snap = await getDoc(accountRef);
+          const data = snap.exists() ? snap.data() : null;
+          const mergedProfile: CloudUserProfile = {
+            ...baseProfile,
+            displayName:
+              data?.displayName ||
+              (persisted && persisted.uid === baseProfile.uid && persisted.displayName) ||
+              baseProfile.displayName,
+            photoURL: baseProfile.photoURL || sanitizePhotoUrl(data?.photoURL),
+            createdAt: data?.createdAt || baseProfile.createdAt
+          };
+          notifyAuthListeners(mergedProfile);
+        } catch {
+          if (persisted && persisted.uid === baseProfile.uid && persisted.displayName) {
+            baseProfile.displayName = persisted.displayName;
+          }
+          notifyAuthListeners(baseProfile);
         }
-        notifyAuthListeners(profile);
       } else {
-        // Only clear persisted session if it was a Google Firebase Auth session
+        // Only clear persisted session if it was a Firebase Google Auth session
         const persisted = getPersistedCloudUser();
-        if (persisted && persisted.provider === 'google' && !persisted.uid.startsWith('usr_')) {
+        if (persisted && persisted.firebaseAuthUid) {
           notifyAuthListeners(null);
         }
       }
@@ -375,7 +464,7 @@ export async function registerWithEmail(
             uid,
             email: cleanEmail,
             displayName: data.displayName || cleanName,
-            photoURL: data.photoURL || null,
+            photoURL: sanitizePhotoUrl(data.photoURL),
             provider: data.provider || 'email',
             createdAt: data.createdAt || Date.now()
           };
@@ -384,6 +473,11 @@ export async function registerWithEmail(
         }
         throw new Error('Există deja un cont cu acest email. Folosește opțiunea de Autentificare (Login).');
       }
+      if (data && (data.googleLinked || data.firebaseAuthUid)) {
+        throw new Error(
+          'Există deja un cont Google asociat cu acest email. Folosește butonul „Continuă cu Google / Gmail”.'
+        );
+      }
     }
 
     const profile: CloudUserProfile = {
@@ -391,7 +485,7 @@ export async function registerWithEmail(
       email: cleanEmail,
       displayName: cleanName,
       photoURL: null,
-      provider: cleanEmail.endsWith('@gmail.com') ? 'google' : 'email',
+      provider: 'email',
       createdAt: Date.now()
     };
 
@@ -400,10 +494,6 @@ export async function registerWithEmail(
       passwordHash,
       updatedAt: Date.now()
     });
-
-    if (cleanEmail.endsWith('@gmail.com')) {
-      saveGmailAccountOnDevice(cleanEmail, cleanName);
-    }
 
     notifyAuthListeners(profile);
     return profile;
@@ -414,7 +504,7 @@ export async function registerWithEmail(
       email: cleanEmail,
       displayName: cleanName,
       photoURL: null,
-      provider: cleanEmail.endsWith('@gmail.com') ? 'google' : 'email',
+      provider: 'email',
       createdAt: Date.now()
     };
     notifyAuthListeners(profile);
@@ -445,24 +535,22 @@ export async function loginWithEmail(
 
   if (snap.exists()) {
     const data = snap.data();
-    if (data.passwordHash && data.passwordHash !== passwordHash) {
-      throw new Error('Parola introdusă este incorectă.');
-    }
     if (!data.passwordHash) {
-      // Save password hash if account was previously created via quick Gmail sign-in without password
-      await setDoc(accountRef, { passwordHash, updatedAt: Date.now() }, { merge: true });
+      throw new Error(
+        'Acest cont nu are o parolă setată și este conectat prin Google. Folosește butonul „Continuă cu Google / Gmail”.'
+      );
+    }
+    if (data.passwordHash !== passwordHash) {
+      throw new Error('Parola introdusă este incorectă.');
     }
     const profile: CloudUserProfile = {
       uid,
       email: cleanEmail,
       displayName: data.displayName || cleanEmail.split('@')[0],
-      photoURL: data.photoURL || null,
-      provider: data.provider || (cleanEmail.endsWith('@gmail.com') ? 'google' : 'email'),
+      photoURL: sanitizePhotoUrl(data.photoURL),
+      provider: data.provider || 'email',
       createdAt: data.createdAt || Date.now()
     };
-    if (cleanEmail.endsWith('@gmail.com')) {
-      saveGmailAccountOnDevice(cleanEmail, profile.displayName);
-    }
     notifyAuthListeners(profile);
     return profile;
   }
@@ -472,6 +560,7 @@ export async function loginWithEmail(
 
 /**
  * Sign in with Google using Firebase Authentication's native Google account chooser popup.
+ * Automatically unifies with any existing manual account sharing the same verified email.
  */
 export async function loginWithGoogle(): Promise<CloudUserProfile> {
   if (typeof window === 'undefined') {
@@ -489,29 +578,47 @@ export async function loginWithGoogle(): Promise<CloudUserProfile> {
       throw new Error('Contul Google selectat nu a returnat o adresă de email validă.');
     }
 
-    const baseProfile = mapFirebaseUserToProfile(fbUser);
+    const baseProfile = await buildUnifiedGoogleProfile(fbUser);
 
-    // Sync profile metadata in Firestore (non-blocking if offline or restricted)
+    // Migrate any projects that may have been saved under the raw Firebase Auth UID
+    await migrateFirebaseUidProjectsToUnified(fbUser.uid, baseProfile.uid);
+
+    // Sync & unify profile metadata in Firestore while preserving existing password/projects
     try {
       const accountRef = doc(db, 'cloud_accounts', baseProfile.uid);
       const existingSnap = await getDoc(accountRef);
       const existingData = existingSnap.exists() ? existingSnap.data() : null;
+
+      if (existingData?.passwordHash && !fbUser.emailVerified) {
+        await firebaseSignOut(auth);
+        throw new Error('Adresa de email a contului Google nu este verificată.');
+      }
+
       const profile: CloudUserProfile = {
         ...baseProfile,
         displayName: existingData?.displayName || baseProfile.displayName,
+        photoURL: baseProfile.photoURL || sanitizePhotoUrl(existingData?.photoURL),
         createdAt: existingData?.createdAt || baseProfile.createdAt
       };
       await setDoc(
         accountRef,
         {
-          ...profile,
+          uid: profile.uid,
+          email: profile.email,
+          displayName: profile.displayName,
+          photoURL: profile.photoURL,
+          provider: 'google',
+          googleLinked: true,
+          firebaseAuthUid: fbUser.uid,
+          createdAt: profile.createdAt,
           updatedAt: Date.now()
         },
         { merge: true }
       );
       notifyAuthListeners(profile);
       return profile;
-    } catch {
+    } catch (syncErr: any) {
+      if (syncErr?.message?.includes('nu este verificată')) throw syncErr;
       notifyAuthListeners(baseProfile);
       return baseProfile;
     }
@@ -563,7 +670,7 @@ export async function updateUserDisplayName(
   };
   try {
     const auth = getFirebaseAuth();
-    if (auth.currentUser && auth.currentUser.uid === uid) {
+    if (auth.currentUser && current.firebaseAuthUid && auth.currentUser.uid === current.firebaseAuthUid) {
       await updateProfile(auth.currentUser, { displayName: cleanName });
     }
   } catch {
