@@ -1,5 +1,15 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import {
+  getAuth,
+  GoogleAuthProvider,
+  signInWithPopup,
+  signOut as firebaseSignOut,
+  onAuthStateChanged,
+  updateProfile,
+  type Auth,
+  type User as FirebaseUser
+} from 'firebase/auth';
+import {
   getFirestore,
   doc,
   getDoc,
@@ -20,6 +30,40 @@ const firebaseConfig = {
 
 const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
 const db = getFirestore(app);
+
+let cachedAuth: Auth | null = null;
+function getFirebaseAuth(): Auth {
+  if (!cachedAuth) {
+    cachedAuth = getAuth(app);
+  }
+  return cachedAuth;
+}
+
+function sanitizePhotoUrl(url?: string | null): string | null {
+  if (!url || typeof url !== 'string') return null;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:' ? parsed.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
+function mapFirebaseUserToProfile(fbUser: FirebaseUser, fallbackCreatedAt?: number): CloudUserProfile {
+  const email = normalizeEmail(fbUser.email || '');
+  const displayName = (fbUser.displayName || email.split('@')[0] || 'User').trim();
+  const createdMs = fbUser.metadata?.creationTime
+    ? Date.parse(fbUser.metadata.creationTime) || fallbackCreatedAt || Date.now()
+    : fallbackCreatedAt || Date.now();
+  return {
+    uid: fbUser.uid,
+    email,
+    displayName,
+    photoURL: sanitizePhotoUrl(fbUser.photoURL),
+    provider: 'google',
+    createdAt: createdMs
+  };
+}
 
 export interface CloudUserProfile {
   uid: string;
@@ -260,10 +304,40 @@ export function setActiveCloudProjectMeta(meta: { id: string; name: string } | n
   }
 }
 
+let firebaseAuthObserverInitialized = false;
+
+function ensureFirebaseAuthObserver() {
+  if (firebaseAuthObserverInitialized || typeof window === 'undefined') return;
+  firebaseAuthObserverInitialized = true;
+  try {
+    const auth = getFirebaseAuth();
+    onAuthStateChanged(auth, (fbUser) => {
+      if (fbUser && fbUser.email) {
+        const persisted = getPersistedCloudUser();
+        const profile = mapFirebaseUserToProfile(fbUser, persisted?.createdAt);
+        // Preserve custom edited displayName if stored for the same uid
+        if (persisted && persisted.uid === profile.uid && persisted.displayName) {
+          profile.displayName = persisted.displayName;
+        }
+        notifyAuthListeners(profile);
+      } else {
+        // Only clear persisted session if it was a Google Firebase Auth session
+        const persisted = getPersistedCloudUser();
+        if (persisted && persisted.provider === 'google' && !persisted.uid.startsWith('usr_')) {
+          notifyAuthListeners(null);
+        }
+      }
+    });
+  } catch (err) {
+    console.warn('Firebase Auth observer init warning:', err);
+  }
+}
+
 export function subscribeToAuthChanges(cb: AuthListener): () => void {
   authListeners.add(cb);
   const current = getPersistedCloudUser();
   cb(current);
+  ensureFirebaseAuthObserver();
 
   return () => {
     authListeners.delete(cb);
@@ -397,74 +471,80 @@ export async function loginWithEmail(
 }
 
 /**
- * Sign in or register with a Google / Gmail account synced via Cloud Firestore across all devices.
+ * Sign in with Google using Firebase Authentication's native Google account chooser popup.
  */
-export async function loginWithGoogle(gmailInfo: {
-  email: string;
-  displayName?: string;
-  pinOrPass?: string;
-}): Promise<CloudUserProfile> {
-  let cleanEmail = normalizeEmail(gmailInfo?.email || '');
-  if (!cleanEmail) {
-    throw new Error('Introdu adresa ta de Gmail (ex: nume@gmail.com).');
-  }
-  if (!cleanEmail.includes('@')) {
-    cleanEmail = `${cleanEmail}@gmail.com`;
+export async function loginWithGoogle(): Promise<CloudUserProfile> {
+  if (typeof window === 'undefined') {
+    throw new Error('Autentificarea Google este disponibilă doar în browser.');
   }
 
-  const uid = await getDeterministicUidForEmail(cleanEmail);
-  const accountRef = doc(db, 'cloud_accounts', uid);
-  const existingSnap = await getDoc(accountRef);
+  const auth = getFirebaseAuth();
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: 'select_account' });
 
-  const passwordHash = gmailInfo.pinOrPass?.trim()
-    ? await hashPassword(cleanEmail, gmailInfo.pinOrPass.trim())
-    : null;
-
-  if (existingSnap.exists()) {
-    const data = existingSnap.data();
-    if (data.passwordHash && passwordHash && data.passwordHash !== passwordHash) {
-      throw new Error('Parola / codul PIN pentru acest cont Gmail nu corespunde.');
+  try {
+    const result = await signInWithPopup(auth, provider);
+    const fbUser = result.user;
+    if (!fbUser || !fbUser.email) {
+      throw new Error('Contul Google selectat nu a returnat o adresă de email validă.');
     }
-    const resolvedName =
-      gmailInfo.displayName?.trim() || data.displayName || cleanEmail.split('@')[0];
-    const profile: CloudUserProfile = {
-      uid,
-      email: cleanEmail,
-      displayName: resolvedName,
-      photoURL: data.photoURL || null,
-      provider: 'google',
-      createdAt: data.createdAt || Date.now()
-    };
-    await setDoc(
-      accountRef,
-      {
-        ...profile,
-        ...(passwordHash && !data.passwordHash ? { passwordHash } : {}),
-        updatedAt: Date.now()
-      },
-      { merge: true }
-    );
-    saveGmailAccountOnDevice(cleanEmail, resolvedName);
-    notifyAuthListeners(profile);
-    return profile;
-  } else {
-    const resolvedName = (gmailInfo.displayName || cleanEmail.split('@')[0]).trim();
-    const profile: CloudUserProfile = {
-      uid,
-      email: cleanEmail,
-      displayName: resolvedName,
-      photoURL: null,
-      provider: 'google',
-      createdAt: Date.now()
-    };
-    await setDoc(accountRef, {
-      ...profile,
-      ...(passwordHash ? { passwordHash } : {}),
-      updatedAt: Date.now()
-    });
-    saveGmailAccountOnDevice(cleanEmail, resolvedName);
-    notifyAuthListeners(profile);
-    return profile;
+
+    const baseProfile = mapFirebaseUserToProfile(fbUser);
+
+    // Sync profile metadata in Firestore (non-blocking if offline or restricted)
+    try {
+      const accountRef = doc(db, 'cloud_accounts', baseProfile.uid);
+      const existingSnap = await getDoc(accountRef);
+      const existingData = existingSnap.exists() ? existingSnap.data() : null;
+      const profile: CloudUserProfile = {
+        ...baseProfile,
+        displayName: existingData?.displayName || baseProfile.displayName,
+        createdAt: existingData?.createdAt || baseProfile.createdAt
+      };
+      await setDoc(
+        accountRef,
+        {
+          ...profile,
+          updatedAt: Date.now()
+        },
+        { merge: true }
+      );
+      notifyAuthListeners(profile);
+      return profile;
+    } catch {
+      notifyAuthListeners(baseProfile);
+      return baseProfile;
+    }
+  } catch (err: any) {
+    const code = err?.code || '';
+    if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+      throw new Error('POPUP_CLOSED');
+    }
+    if (code === 'auth/popup-blocked') {
+      throw new Error(
+        'Browserul a blocat fereastra popup Google. Permite ferestrele pop-up pentru acest site și încearcă din nou.'
+      );
+    }
+    if (code === 'auth/unauthorized-domain') {
+      const host = typeof window !== 'undefined' ? window.location.hostname : '';
+      throw new Error(
+        `Domeniul „${host}” nu este autorizat în Firebase Authentication. Adaugă-l în Firebase Console → Authentication → Settings → Authorized domains (proiect: ${firebaseConfig.projectId}).`
+      );
+    }
+    if (code === 'auth/configuration-not-allowed' || code === 'auth/configuration-not-found') {
+      throw new Error(
+        `Firebase Authentication nu este inițializat în proiectul „${firebaseConfig.projectId}”. Deschide Firebase Console → Authentication → apasă „Get started”, activează furnizorul Google și adaugă acest domeniu în Authorized domains.`
+      );
+    }
+    if (code === 'auth/operation-not-allowed') {
+      throw new Error(
+        `Furnizorul Google Sign-In nu este activat în Firebase Console → Authentication → Sign-in method (proiect: ${firebaseConfig.projectId}).`
+      );
+    }
+    if (code === 'auth/network-request-failed') {
+      throw new Error('Eroare de rețea la conectarea cu Google. Verifică conexiunea la internet.');
+    }
+    throw new Error(err?.message || 'Eroare la autentificarea cu Google.');
   }
 }
 
@@ -482,6 +562,14 @@ export async function updateUserDisplayName(
     displayName: cleanName
   };
   try {
+    const auth = getFirebaseAuth();
+    if (auth.currentUser && auth.currentUser.uid === uid) {
+      await updateProfile(auth.currentUser, { displayName: cleanName });
+    }
+  } catch {
+    // Ignore auth profile update error
+  }
+  try {
     const accountRef = doc(db, 'cloud_accounts', uid);
     await setDoc(accountRef, { displayName: cleanName, updatedAt: Date.now() }, { merge: true });
   } catch {
@@ -492,6 +580,16 @@ export async function updateUserDisplayName(
 }
 
 export async function logoutCloudUser(): Promise<void> {
+  try {
+    if (typeof window !== 'undefined') {
+      const auth = getFirebaseAuth();
+      if (auth.currentUser) {
+        await firebaseSignOut(auth);
+      }
+    }
+  } catch {
+    // Ignore Firebase sign-out error
+  }
   notifyAuthListeners(null);
 }
 

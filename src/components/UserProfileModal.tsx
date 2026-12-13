@@ -15,7 +15,6 @@ import X from 'lucide-react/icons/x';
 import RefreshCw from 'lucide-react/icons/refresh-cw';
 import Mail from 'lucide-react/icons/mail';
 import Lock from 'lucide-react/icons/lock';
-import Sparkles from 'lucide-react/icons/sparkles';
 import {
   CloudUserProfile,
   CloudProjectSummary,
@@ -29,7 +28,6 @@ import {
   loadUserCloudProject,
   renameUserCloudProject,
   deleteUserCloudProject,
-  getSavedGmailAccountsOnDevice,
 } from '../utils/firebaseCloud';
 import {
   Dialog,
@@ -73,14 +71,7 @@ export default function UserProfileModal({
   const [displayName, setDisplayName] = useState('');
   const [showPassword, setShowPassword] = useState(false);
 
-  const [googleDirectOpen, setGoogleDirectOpen] = useState(false);
-  const [gmailAddress, setGmailAddress] = useState('');
-  const [gmailName, setGmailName] = useState('');
-  const [gmailPass, setGmailPass] = useState('');
-  const [savedGmailAccounts, setSavedGmailAccounts] = useState<
-    Array<{ email: string; displayName: string }>
-  >([]);
-
+  const [googleBusy, setGoogleBusy] = useState(false);
   const [authBusy, setAuthBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
@@ -109,9 +100,6 @@ export default function UserProfileModal({
   }, []);
 
   useEffect(() => {
-    if (isOpen) {
-      setSavedGmailAccounts(getSavedGmailAccountsOnDevice());
-    }
     if (isOpen && currentUser?.uid) {
       fetchProjects(currentUser.uid);
       setProfileNameDraft(currentUser.displayName || '');
@@ -169,66 +157,32 @@ export default function UserProfileModal({
   const handleGoogleButtonClick = async () => {
     setErrorMsg(null);
     setSuccessMsg(null);
-    if (email && email.trim().length > 2) {
-      setAuthBusy(true);
-      try {
-        const user = await loginWithGoogle({
-          email: email.trim(),
-          displayName: displayName.trim() || undefined,
-          pinOrPass: password || undefined,
-        });
-        onShowToast?.(`🔵 Conectat cu Google: ${user.email}`);
+    setGoogleBusy(true);
+    setAuthBusy(true);
+    try {
+      const user = await loginWithGoogle();
+      const msg = isRo
+        ? `Conectat cu Google: ${user.email}`
+        : isRu
+        ? `Вход через Google: ${user.email}`
+        : `Signed in with Google: ${user.email}`;
+      setSuccessMsg(msg);
+      onShowToast?.(`🔵 ${msg}`);
+    } catch (err: any) {
+      if (err?.message === 'POPUP_CLOSED') {
+        // User dismissed the Google account chooser — no error banner needed
         return;
-      } catch (err: any) {
-        setErrorMsg(err?.message || 'Eroare la conectarea cu Gmail.');
-      } finally {
-        setAuthBusy(false);
       }
-      return;
-    }
-
-    setSavedGmailAccounts(getSavedGmailAccountsOnDevice());
-    setGoogleDirectOpen((prev) => !prev);
-  };
-
-  const handleQuickSelectSavedGmail = async (acc: { email: string; displayName: string }) => {
-    setErrorMsg(null);
-    setAuthBusy(true);
-    try {
-      const user = await loginWithGoogle({
-        email: acc.email,
-        displayName: acc.displayName,
-      });
-      setGoogleDirectOpen(false);
-      onShowToast?.(`🔵 Conectat cu Gmail: ${user.email}`);
-    } catch (err: any) {
-      setGmailAddress(acc.email);
-      setGmailName(acc.displayName);
-      setErrorMsg(err?.message || 'Introdu parola/PIN-ul asociat acestui cont Gmail.');
+      setErrorMsg(
+        err?.message ||
+          (isRo
+            ? 'Eroare la conectarea cu contul Google.'
+            : isRu
+            ? 'Ошибка входа через Google.'
+            : 'Failed to sign in with Google.')
+      );
     } finally {
-      setAuthBusy(false);
-    }
-  };
-
-  const handleGoogleDirectSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setErrorMsg(null);
-    setAuthBusy(true);
-    try {
-      let cleanGmail = gmailAddress.trim().toLowerCase();
-      if (cleanGmail && !cleanGmail.includes('@')) {
-        cleanGmail = `${cleanGmail}@gmail.com`;
-      }
-      const user = await loginWithGoogle({
-        email: cleanGmail,
-        displayName: gmailName.trim() || undefined,
-        pinOrPass: gmailPass,
-      });
-      setGoogleDirectOpen(false);
-      onShowToast?.(`🔵 Conectat cu Gmail: ${user.email}`);
-    } catch (err: any) {
-      setErrorMsg(err?.message || 'Eroare la conectarea cu Gmail.');
-    } finally {
+      setGoogleBusy(false);
       setAuthBusy(false);
     }
   };
@@ -505,7 +459,7 @@ export default function UserProfileModal({
               <div className="relative flex items-center py-1">
                 <div className="flex-grow border-t border-white/[0.08]" />
                 <span className="mx-3 text-[10px] font-bold uppercase tracking-wider text-[#8B949E]">
-                  {isRo ? 'sau rapid cu Gmail' : 'or quick Gmail'}
+                  {isRo ? 'sau continuă cu Google' : isRu ? 'или через Google' : 'or continue with Google'}
                 </span>
                 <div className="flex-grow border-t border-white/[0.08]" />
               </div>
@@ -514,66 +468,40 @@ export default function UserProfileModal({
                 type="button"
                 disabled={authBusy}
                 onClick={handleGoogleButtonClick}
-                className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl border border-[#262B34] bg-[#14171C] py-2.5 text-xs font-semibold text-[#F5F7FA] transition hover:bg-[#1C2027]"
+                className="flex w-full cursor-pointer items-center justify-center gap-2.5 rounded-xl border border-[#262B34] bg-[#14171C] py-2.5 text-xs font-semibold text-[#F5F7FA] transition hover:bg-[#1C2027] disabled:cursor-not-allowed disabled:opacity-60"
               >
-                <Sparkles className="h-4 w-4 text-[#C9D1D9]" />
-                <span>{isRo ? 'Conectare Rapidă cu Google / Gmail' : 'Quick Connect with Google / Gmail'}</span>
+                <svg className="h-4 w-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                  <path
+                    fill="#4285F4"
+                    d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
+                  />
+                  <path
+                    fill="#34A853"
+                    d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
+                  />
+                  <path
+                    fill="#FBBC05"
+                    d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"
+                  />
+                  <path
+                    fill="#EA4335"
+                    d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"
+                  />
+                </svg>
+                <span>
+                  {googleBusy
+                    ? isRo
+                      ? 'Se deschide selectarea contului Google...'
+                      : isRu
+                      ? 'Открытие выбора аккаунта Google...'
+                      : 'Opening Google account chooser...'
+                    : isRo
+                    ? 'Continuă cu Google / Gmail'
+                    : isRu
+                    ? 'Войти через Google / Gmail'
+                    : 'Continue with Google / Gmail'}
+                </span>
               </button>
-
-              {googleDirectOpen && (
-                <div className="space-y-3 rounded-xl border border-[#17789E]/50 bg-[#0F5773]/15 p-3.5">
-                  {savedGmailAccounts.length > 0 && (
-                    <div className="space-y-1.5">
-                      <div className="text-[11px] font-semibold text-[#C9D1D9]">
-                        {isRo ? 'Conturi salvate pe acest dispozitiv:' : 'Saved accounts:'}
-                      </div>
-                      {savedGmailAccounts.map((acc) => (
-                        <button
-                          key={acc.email}
-                          type="button"
-                          onClick={() => handleQuickSelectSavedGmail(acc)}
-                          className="flex w-full cursor-pointer items-center justify-between rounded-lg border border-white/[0.08] bg-[#090A0C] px-3 py-2 text-left text-xs hover:bg-[#14171C]"
-                        >
-                          <span className="font-semibold text-[#F5F7FA]">{acc.displayName}</span>
-                          <span className="text-[#8B949E]">{acc.email}</span>
-                        </button>
-                      ))}
-                    </div>
-                  )}
-
-                  <form onSubmit={handleGoogleDirectSubmit} className="space-y-2">
-                    <input
-                      type="text"
-                      required
-                      value={gmailAddress}
-                      onChange={(e) => setGmailAddress(e.target.value)}
-                      placeholder="adresa@gmail.com"
-                      className="w-full rounded-lg border border-[#262B34] bg-[#090A0C] px-3 py-2 text-xs text-[#F5F7FA] outline-none focus:border-[#0F5773]"
-                    />
-                    <input
-                      type="text"
-                      value={gmailName}
-                      onChange={(e) => setGmailName(e.target.value)}
-                      placeholder={isRo ? 'Nume afișat (opțional)' : 'Display name'}
-                      className="w-full rounded-lg border border-[#262B34] bg-[#090A0C] px-3 py-2 text-xs text-[#F5F7FA] outline-none focus:border-[#0F5773]"
-                    />
-                    <input
-                      type="password"
-                      value={gmailPass}
-                      onChange={(e) => setGmailPass(e.target.value)}
-                      placeholder={isRo ? 'PIN / Parolă sincronizare (opțional)' : 'Sync PIN (optional)'}
-                      className="w-full rounded-lg border border-[#262B34] bg-[#090A0C] px-3 py-2 text-xs text-[#F5F7FA] outline-none focus:border-[#0F5773]"
-                    />
-                    <button
-                      type="submit"
-                      disabled={authBusy}
-                      className="w-full cursor-pointer rounded-lg bg-[#0F5773] border border-[#17789E] py-2 text-xs font-bold text-[#F5F7FA] hover:bg-[#146E91]"
-                    >
-                      {isRo ? 'Conectează Gmail' : 'Connect Gmail'}
-                    </button>
-                  </form>
-                </div>
-              )}
             </div>
           ) : (
             /* LOGGED IN CLOUD PROJECTS VIEW */
@@ -581,9 +509,18 @@ export default function UserProfileModal({
               {/* Profile Card */}
               <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/[0.08] bg-[#14171C] p-3.5">
                 <div className="flex items-center gap-3">
-                  <div className="flex h-11 w-11 items-center justify-center rounded-full bg-[#0F5773] border border-[#17789E]/60 text-base font-extrabold text-[#F5F7FA]">
-                    {(currentUser.displayName || currentUser.email || 'U')[0].toUpperCase()}
-                  </div>
+                  {currentUser.photoURL && currentUser.photoURL.startsWith('https://') ? (
+                    <img
+                      src={currentUser.photoURL}
+                      alt={currentUser.displayName || 'Google avatar'}
+                      referrerPolicy="no-referrer"
+                      className="h-11 w-11 rounded-full border border-[#17789E]/60 object-cover"
+                    />
+                  ) : (
+                    <div className="flex h-11 w-11 items-center justify-center rounded-full bg-[#0F5773] border border-[#17789E]/60 text-base font-extrabold text-[#F5F7FA]">
+                      {(currentUser.displayName || currentUser.email || 'U')[0].toUpperCase()}
+                    </div>
+                  )}
                   <div>
                     {editingProfileName ? (
                       <div className="flex items-center gap-1.5">

@@ -1,6 +1,7 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
-  output: 'export'
+  output: 'export',
+  serverExternalPackages: ['firebase', '@firebase/auth', '@firebase/firestore', '@grpc/grpc-js']
 };
 
 export default nextConfig;
