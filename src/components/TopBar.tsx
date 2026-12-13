@@ -21,6 +21,9 @@ import Map from 'lucide-react/icons/map';
 import FileSpreadsheet from 'lucide-react/icons/file-spreadsheet';
 import Eye from 'lucide-react/icons/eye';
 import Sparkles from 'lucide-react/icons/sparkles';
+import AlertTriangle from 'lucide-react/icons/alert-triangle';
+import Check from 'lucide-react/icons/check';
+import RefreshCw from 'lucide-react/icons/refresh-cw';
 import { I18N } from '../i18n/translations';
 import { cn } from '../utils/cn';
 import {
@@ -63,6 +66,12 @@ export interface TopBarProps {
   onExportSceneObj?: () => void;
   currentUser?: { uid: string; email: string; displayName: string; photoURL?: string | null } | null;
   activeCloudProjectName?: string | null;
+  hasUnsavedCloudChanges?: boolean;
+  cloudSyncStatus?: 'idle' | 'saving' | 'saved' | 'error';
+  cloudAutosaveEnabled?: boolean;
+  onQuickCloudSave?: () => void;
+  collisionCount?: number;
+  onToggleCollisionPanel?: () => void;
   onOpenUserProfile?: () => void;
   onOpenPhotorealRender?: () => void;
   onOpenShareModal?: () => void;
@@ -96,6 +105,13 @@ export default function TopBar({
   onExportSceneB3D,
   onExportSceneObj,
   currentUser,
+  activeCloudProjectName,
+  hasUnsavedCloudChanges = false,
+  cloudSyncStatus = 'idle',
+  cloudAutosaveEnabled = false,
+  onQuickCloudSave,
+  collisionCount = 0,
+  onToggleCollisionPanel,
   onOpenUserProfile,
   onOpenPhotorealRender,
   onOpenShareModal,
@@ -147,6 +163,85 @@ export default function TopBar({
 
       {/* Top Actions */}
       <div className="pointer-events-auto flex flex-wrap items-center justify-end gap-1.5">
+        {/* Live Collision / Clearance Warning Button */}
+        {collisionCount > 0 && onToggleCollisionPanel && (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                onClick={onToggleCollisionPanel}
+                className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-amber-500/60 bg-amber-950/85 px-2.5 text-xs font-semibold text-amber-200 shadow-lg backdrop-blur-xl transition hover:bg-amber-900/90"
+              >
+                <AlertTriangle className="h-3.5 w-3.5 text-amber-400" />
+                <span>{collisionCount}</span>
+              </button>
+            </TooltipTrigger>
+            <TooltipContent>
+              {isRo
+                ? `${collisionCount} avertizări de coliziune / gabarit (click pentru detalii)`
+                : isRu
+                ? `${collisionCount} предупреждений о коллизиях (нажмите для деталей)`
+                : `${collisionCount} collision / clearance warning(s) (click for details)`}
+            </TooltipContent>
+          </Tooltip>
+        )}
+
+        {/* Active Cloud Project Sync / Unsaved Changes Status */}
+        {currentUser && activeCloudProjectName && !isSharedReadOnly && (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                disabled={cloudSyncStatus === 'saving'}
+                onClick={() => {
+                  if (hasUnsavedCloudChanges && onQuickCloudSave) {
+                    onQuickCloudSave();
+                  } else {
+                    onOpenUserProfile?.();
+                  }
+                }}
+                className={cn(
+                  'hidden h-8 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium shadow-lg backdrop-blur-xl transition sm:inline-flex',
+                  cloudSyncStatus === 'saving'
+                    ? 'border-[#17789E] bg-[#0F5773]/90 text-white'
+                    : hasUnsavedCloudChanges
+                    ? 'border-amber-500/55 bg-amber-950/75 text-amber-100 hover:bg-amber-900/80'
+                    : cloudSyncStatus === 'error'
+                    ? 'border-red-500/50 bg-red-950/75 text-red-200 hover:bg-red-900/80'
+                    : 'border-[#355E43] bg-[#1F3627]/85 text-[#F5F7FA] hover:bg-[#2A4935]'
+                )}
+              >
+                {cloudSyncStatus === 'saving' ? (
+                  <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                ) : hasUnsavedCloudChanges ? (
+                  <span className="h-2 w-2 rounded-full bg-amber-400" />
+                ) : (
+                  <Check className="h-3.5 w-3.5 text-emerald-300" />
+                )}
+                <span className="max-w-[130px] truncate">{activeCloudProjectName}</span>
+                {hasUnsavedCloudChanges && (
+                  <span className="hidden text-[10px] font-bold uppercase tracking-wide text-amber-300 xl:inline">
+                    {isRo ? '• Nesalvat' : isRu ? '• Не сохр.' : '• Unsaved'}
+                  </span>
+                )}
+              </button>
+            </TooltipTrigger>
+            <TooltipContent>
+              {cloudSyncStatus === 'saving'
+                ? isRo
+                  ? 'Se sincronizează proiectul în Cloud...'
+                  : 'Syncing project to Cloud...'
+                : hasUnsavedCloudChanges
+                ? isRo
+                  ? `Modificări nesalvate în Cloud${cloudAutosaveEnabled ? ' (Autosave activ)' : ''} — Click pentru salvare rapidă`
+                  : `Unsaved Cloud changes${cloudAutosaveEnabled ? ' (Autosave ON)' : ''} — Click to sync now`
+                : isRo
+                ? `Proiect sincronizat în Cloud${cloudAutosaveEnabled ? ' • Autosave ON' : ''}`
+                : `Project synced to Cloud${cloudAutosaveEnabled ? ' • Autosave ON' : ''}`}
+            </TooltipContent>
+          </Tooltip>
+        )}
+
         {/* Project Dropdown Menu (Radix UI) */}
         <DropdownMenu>
           <DropdownMenuTrigger asChild>

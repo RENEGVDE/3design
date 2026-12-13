@@ -16,6 +16,11 @@ import {
   packPanelsIntoBoxes
 } from '../utils/furnitureCadEngine';
 import {
+  exportWorkshopReportPdf,
+  generateNestingSheetsDxf,
+  triggerTextDownload
+} from '../utils/workshopExporter';
+import {
   Dialog,
   DialogContent,
   DialogDescription,
@@ -639,6 +644,46 @@ export default function TechnicalReportModal({
       window.print();
     };
 
+    const handleDownloadDirectPdf = () => {
+      const sheetUrls: string[] = [];
+      if (nestingCanvasRef.current) {
+        try {
+          sheetUrls.push(nestingCanvasRef.current.toDataURL('image/png'));
+        } catch {
+          // Ignore canvas capture error
+        }
+      }
+      let bpUrl: string | null = null;
+      if (blueprintCanvasRef.current) {
+        try {
+          bpUrl = blueprintCanvasRef.current.toDataURL('image/png');
+        } catch {
+          // Ignore
+        }
+      }
+      exportWorkshopReportPdf({
+        lang,
+        screenshotUrl,
+        stats,
+        currency,
+        parts: aggregatedParts,
+        nestingSheets: nestingResult.sheets || [],
+        nestingSheetDataUrls: sheetUrls,
+        blueprintDataUrl: bpUrl
+      });
+    };
+
+    const handleDownloadNestingDxf = () => {
+      const sheets = nestingResult.sheets || [];
+      if (sheets.length === 0) return;
+      const dxf = generateNestingSheetsDxf(sheets);
+      triggerTextDownload(
+        dxf,
+        `plan_debitare_raskroy_${sheetFormat}_${Date.now()}.dxf`,
+        'application/dxf;charset=utf-8'
+      );
+    };
+
     const cardClass =
       'rounded-xl border border-white/[0.08] bg-[#14171C] p-4 flex flex-col gap-2 print:border-slate-300 print:bg-white print:text-slate-900 print:break-inside-avoid';
     const cardTitleClass =
@@ -716,15 +761,33 @@ export default function TechnicalReportModal({
                   title="Export CSV pentru utilaje de debitare"
                 >
                   <span>📥</span>
-                  <span>CSV Debitare</span>
+                  <span>CSV</span>
                 </button>
                 <button
                   type="button"
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F5773] border border-[#17789E] px-3.5 py-1.5 text-xs font-bold text-[#F5F7FA] hover:bg-[#146E91] transition cursor-pointer"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#262B34] bg-[#1C2027] px-2.5 py-1.5 text-xs font-semibold text-[#C9D1D9] hover:bg-[#262B34] hover:text-[#F5F7FA] transition-colors cursor-pointer"
+                  onClick={handleDownloadNestingDxf}
+                  title={isRo ? 'Exportă planul de debitare în format AutoCAD DXF (mm)' : 'Export 2D cutting layout as AutoCAD DXF'}
+                >
+                  <span>📐</span>
+                  <span>DXF</span>
+                </button>
+                <button
+                  type="button"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F5773] border border-[#17789E] px-3 py-1.5 text-xs font-bold text-[#F5F7FA] hover:bg-[#146E91] transition cursor-pointer"
+                  onClick={handleDownloadDirectPdf}
+                  title={isRo ? 'Descarcă direct fișierul PDF al raportului tehnic' : 'Download workshop report directly as PDF'}
+                >
+                  <span>📄</span>
+                  <span>{isRo ? 'Descarcă PDF' : isRu ? 'Скачать PDF' : 'Download PDF'}</span>
+                </button>
+                <button
+                  type="button"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#262B34] bg-[#1C2027] px-2.5 py-1.5 text-xs font-medium text-[#C9D1D9] hover:bg-[#262B34] hover:text-[#F5F7FA] transition cursor-pointer"
                   onClick={handlePrint}
+                  title={isRo ? 'Tipărește din browser' : 'Print'}
                 >
                   <span>🖨️</span>
-                  <span>{isRo ? 'Tipărește / PDF' : isRu ? 'Печать / PDF' : 'Print / PDF'}</span>
                 </button>
                 <button
                   type="button"
@@ -999,7 +1062,16 @@ export default function TechnicalReportModal({
                                               </button>
                                             </div>
 
-                                            <div className="flex items-center gap-2">
+                                            <div className="flex flex-wrap items-center gap-2">
+                                              <button
+                                                type="button"
+                                                onClick={handleDownloadNestingDxf}
+                                                className="inline-flex items-center gap-1.5 rounded-lg border border-[#262B34] bg-[#1C2027] px-2.5 py-1 text-xs font-semibold text-[#F5F7FA] hover:bg-[#262B34] transition-colors cursor-pointer"
+                                                title={isRo ? 'Descarcă toate foile de debitare în format AutoCAD DXF (mm)' : 'Export all cutting sheets as DXF'}
+                                              >
+                                                <span>📐</span>
+                                                <span>{isRo ? 'Export DXF (CAD)' : 'Export DXF'}</span>
+                                              </button>
                                               <button
                                                 type="button"
                                                 onClick={handleDownloadNestingSheetPng}
@@ -1007,16 +1079,16 @@ export default function TechnicalReportModal({
                                                 title="Descarcă imaginea de debitare la rezoluție înaltă"
                                               >
                                                 <span>📥</span>
-                                                <span>{isRo ? 'Descarcă PNG Foaie' : 'Download Sheet PNG'}</span>
+                                                <span>{isRo ? 'PNG Foaie' : 'Sheet PNG'}</span>
                                               </button>
                                               <button
                                                 type="button"
-                                                onClick={handlePrint}
+                                                onClick={handleDownloadDirectPdf}
                                                 className="inline-flex items-center gap-1.5 rounded-lg border border-[#355E43] bg-[#1F3627] px-2.5 py-1 text-xs font-medium text-[#F5F7FA] hover:bg-[#2A4935] transition-colors cursor-pointer"
-                                                title="Imprimare fișă tehnică și plan de debitare atelier"
+                                                title="Descarcă direct PDF cu planul de debitare"
                                               >
-                                                <span>🖨️</span>
-                                                <span>{isRo ? 'Imprimă Plan' : 'Print Plan'}</span>
+                                                <span>📄</span>
+                                                <span>{isRo ? 'Export PDF' : 'Export PDF'}</span>
                                               </button>
                                             </div>
                                           </div>

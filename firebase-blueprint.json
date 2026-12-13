@@ -1,0 +1,193 @@
+{
+  "entities": {
+    "CloudAccount": {
+      "title": "CloudAccount",
+      "description": "User profile document keyed by unified email-derived account ID, bound to a verified Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 64
+        },
+        "firebaseAuthUid": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 128
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "provider": {
+          "type": "string",
+          "enum": ["email", "google"]
+        },
+        "googleLinked": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "number"
+        }
+      },
+      "required": ["uid", "firebaseAuthUid", "email", "displayName", "provider", "createdAt", "updatedAt"]
+    },
+    "CloudProjectSummary": {
+      "title": "CloudProjectSummary",
+      "description": "Metadata summary for a user's saved 3D kitchen/furniture CAD project.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 80
+        },
+        "uid": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 64
+        },
+        "ownerAuthUid": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 128
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "createdAt": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "number"
+        },
+        "modelsCount": {
+          "type": "number"
+        },
+        "appliancesCount": {
+          "type": "number"
+        },
+        "roomSummary": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "thumbnailDataUrl": {
+          "type": "string",
+          "maxLength": 350000
+        },
+        "thumbnailStorageUrl": {
+          "type": "string",
+          "maxLength": 2048
+        },
+        "storageAssetPaths": {
+          "type": "array",
+          "description": "Bounded list of Firebase Storage paths referenced by this project (max 100)."
+        },
+        "chunkCount": {
+          "type": "number"
+        },
+        "totalBytes": {
+          "type": "number"
+        }
+      },
+      "required": ["id", "uid", "name", "createdAt", "updatedAt", "chunkCount", "totalBytes"]
+    },
+    "ProjectChunk": {
+      "title": "ProjectChunk",
+      "description": "Serialized JSON payload slice for a cloud or shared 3D project.",
+      "type": "object",
+      "properties": {
+        "index": {
+          "type": "number"
+        },
+        "data": {
+          "type": "string",
+          "maxLength": 750000
+        }
+      },
+      "required": ["index", "data"]
+    },
+    "SharedProject": {
+      "title": "SharedProject",
+      "description": "Public read-only 3D client presentation link metadata.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 80
+        },
+        "ownerAuthUid": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 128
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "authorName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "number"
+        },
+        "roomSummary": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "thumbnailDataUrl": {
+          "type": "string",
+          "maxLength": 350000
+        },
+        "thumbnailStorageUrl": {
+          "type": "string",
+          "maxLength": 2048
+        },
+        "chunkCount": {
+          "type": "number"
+        },
+        "totalBytes": {
+          "type": "number"
+        }
+      },
+      "required": ["id", "name", "authorName", "createdAt", "chunkCount", "totalBytes"]
+    }
+  },
+  "firestore": {
+    "/cloud_accounts/{accountId}": {
+      "schema": { "$ref": "#/entities/CloudAccount" },
+      "description": "Private user account profiles keyed by unified email-derived accountId, readable/writable only by the verified Firebase Auth owner."
+    },
+    "/users/{accountId}/projects/{projectId}": {
+      "schema": { "$ref": "#/entities/CloudProjectSummary" },
+      "description": "Private saved 3D projects owned by accountId."
+    },
+    "/users/{accountId}/projects/{projectId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/ProjectChunk" },
+      "description": "Serialized payload chunks belonging to a private user project."
+    },
+    "/shared_projects/{shareId}": {
+      "schema": { "$ref": "#/entities/SharedProject" },
+      "description": "Public read-only shared 3D presentation links (direct get only; collection listing blocked)."
+    },
+    "/shared_projects/{shareId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/ProjectChunk" },
+      "description": "Serialized payload chunks for a public read-only shared 3D presentation."
+    }
+  }
+}
